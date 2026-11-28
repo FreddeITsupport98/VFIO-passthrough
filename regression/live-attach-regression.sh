@@ -297,6 +297,60 @@ assert_contains_file \
   "R102 the wrapper states the hotplug-on guidance explicitly" \
   'there is no hostdev to pin' \
   "$VFIO_SCRIPT"
+# --- R103: the S3 reset cycle + capability-relative setpci + graceful vm-stop ---
+assert_contains_file \
+  "R103 the LnkCtl accesses are capability-relative (the offset bug fix)" \
+  'CAP_EXP+10.w' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R103 the LnkCtl2 accesses are capability-relative" \
+  'CAP_EXP+30.w' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R103 the S3 conf key defaults OFF" \
+  'VFIO_DYNAMIC_S3_RESET="0"' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R103 the S3 worker generator is defined" \
+  'install_s3_reset_worker()' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R103 the hook fires the S3 worker detached" \
+  'systemd-run --no-block --unit="vfio-s3-reset-$(date +%s)"' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R103 the alarm is RTC-only then systemd suspend (never rtcwake -m mem)" \
+  'rtcwake -m no -s "$S3_SECS"' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R103 the worker cooldown stamp exists" \
+  's3-reset-last.ts' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R103 the 5/5 manual gate is enforced with the documented override" \
+  'VFIO_S3_FORCE=1 sudo $SCRIPT_NAME --s3-reset-on' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R103 vm-stop live-detaches via the device fragments" \
+  'detach-device "$_dom" "$LIVE_ATTACH_GPU_XML" --live' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R103 vm-stop waits for the device-removed confirmation" \
+  '--event device-removed --timeout 25' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R103 the graceful stop journals under the shared tag" \
+  'vmstop: domain=$_dom detached=' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R103 remove_live_attach sweeps the worker + state (uninstaller rule)" \
+  'rm -f "$S3_RESET_WORKER"' \
+  "$VFIO_SCRIPT"
+
+# R102-era hidden damage repaired with R103: the R102 insert consumed the
+# header of this assert and left an orphaned fragment + a stray duplicate of
+# the helper-script comment (the manual pass/fail accounting masked it — one
+# assert silently never ran). Restored verbatim.
 assert_contains_file \
   "R100 the pin wrapper is defined" \
   '_menu_vbios_pin()' \

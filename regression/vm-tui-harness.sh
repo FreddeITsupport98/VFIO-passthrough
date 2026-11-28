@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vm-tui-harness.sh — the consolidated R82-R102 validation suite for the
+# vm-tui-harness.sh — the consolidated R82-R103 validation suite for the
 # built-in VM manager, the Looking Glass integration, and the debug
 # windows (relocated into the repo at R95 after /tmp wiped the scratch
 # harness TWICE in one arc; the scratch dir is now a per-run mktemp).
@@ -55,6 +55,8 @@
 #      tray/menu/CLI wiring, incl. a functional video-restore patcher unit).
 #   27. (R102) the vBIOS TUI entry DETECTS + SHOWS its state (state-aware
 #      menu label + per-VM hotplug mode; functional word-helper unit).
+#   28. (R103) the S3 reset cycle + capability-relative setpci + graceful
+#      vm-stop (statics + a functional sandbox drive of the S3 worker).
 # Scratch: a per-run mktemp dir (cleaned on exit); zero host side effects.
 set -uo pipefail
 
@@ -940,6 +942,74 @@ if [[ "$_rc" == "0" ]] && grep -qF '<model type="virtio" heads="1" primary="yes"
   printf 'PASS: 26q restore-to-virtio re-applies the stored attrs\n'; PASS=$((PASS+1))
 else
   printf 'FAIL: 26q restore-to-virtio rc=%s, xml: %s\n' "$_rc" "$(grep -o "<model[^>]*" "$H/out/maint-video.xml" 2>/dev/null || echo none)" >&2; FAIL=$((FAIL+1)); FAILED+=("26q restore to virtio")
+fi
+
+# 28 (R103): the S3 reset cycle + the capability-relative setpci fix + the
+# graceful vm-stop. Statics + a FUNCTIONAL sandbox drive of the extracted S3
+# worker (fake virsh/rtcwake/systemctl/logger; the deep-sleep gate reads the
+# REAL /sys/power/mem_sleep — this host has [deep] — and the health check
+# probes the REAL live card, so a genuine PASS is recorded; the cooldown
+# then blocks a second cycle within 600s).
+ck_grep "28a the LnkCtl reads are capability-relative" 'CAP_EXP+10.w' "$REPO/vfio.sh"
+ck_grep "28b the LnkCtl2 accesses are capability-relative" 'CAP_EXP+30.w' "$REPO/vfio.sh"
+ck_grep "28c the LnkSta polls are capability-relative" 'CAP_EXP+12.w' "$REPO/vfio.sh"
+ck_not_grep "28d no old fixed-offset LnkCtl reads remain" '"$_upstream" 68.w' "$REPO/vfio.sh"
+ck_not_grep "28e no old fixed-offset LnkCtl2 remains" '"$_upstream" 88.w' "$REPO/vfio.sh"
+ck_not_grep "28f no old fixed-offset LnkSta remains" '"$_upstream" 6A.w' "$REPO/vfio.sh"
+ck_grep "28g the S3 conf key defaults OFF" 'VFIO_DYNAMIC_S3_RESET="0"' "$REPO/vfio.sh"
+ck_grep "28h the worker generator is defined" 'install_s3_reset_worker()' "$REPO/vfio.sh"
+ck_grep "28i the hook fires the worker detached" 'systemd-run --no-block --unit="vfio-s3-reset-$(date +%s)"' "$REPO/vfio.sh"
+ck_grep "28j the alarm is RTC-only then systemd suspend (never rtcwake -m mem)" 'rtcwake -m no -s "$S3_SECS"' "$REPO/vfio.sh"
+ck_grep "28k the cooldown stamp exists" 's3-reset-last.ts' "$REPO/vfio.sh"
+ck_grep "28l the 5/5 gate is enforced with the documented override" 'VFIO_S3_FORCE=1 sudo $SCRIPT_NAME --s3-reset-on' "$REPO/vfio.sh"
+ck_grep "28m vm-stop live-detaches via the device fragments" 'detach-device "$_dom" "$LIVE_ATTACH_GPU_XML" --live' "$REPO/vfio.sh"
+ck_grep "28n vm-stop waits for the device-removed confirmation" '--event device-removed --timeout 25' "$REPO/vfio.sh"
+ck_grep "28o remove_live_attach sweeps the worker" 'rm -f "$S3_RESET_WORKER"' "$REPO/vfio.sh"
+# 28p-28t functional: the extracted S3 worker VERBATIM in a sandbox.
+sed -n "/write_file_atomic \"\$S3_RESET_WORKER\" 0755 \"root:root\" <<.S3EOF./,/^S3EOF\$/p" "$REPO/vfio.sh" | sed "1d;\$d" > "$H/s3worker.sh"
+if bash -n "$H/s3worker.sh"; then
+  printf 'PASS: 28p the extracted S3 worker is valid bash\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 28p the extracted S3 worker failed bash -n\n' >&2; FAIL=$((FAIL+1)); FAILED+=("28p worker syntax")
+fi
+mkdir -p "$H/s3bin" "$H/out/s3state"
+cat > "$H/s3bin/virsh" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat > "$H/s3bin/rtcwake" <<'EOF'
+#!/usr/bin/env bash
+H="${R82_H:?}"
+printf 'rtcwake-args: %s\n' "$*" >> "$H/out/s3-calls"
+exit 0
+EOF
+cat > "$H/s3bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+H="${R82_H:?}"
+printf 'systemctl-args: %s\n' "$*" >> "$H/out/s3-calls"
+exit 0
+EOF
+cat > "$H/s3bin/logger" <<'EOF'
+#!/usr/bin/env bash
+H="${R82_H:?}"
+printf 'logger-line: %s\n' "$*" >> "$H/out/s3-logger"
+exit 0
+EOF
+chmod +x "$H/s3bin/"*
+rm -f "$H/out/s3-calls" "$H/out/s3state/s3-reset-last.ts" "$H/out/s3state/s3-test-pass.log"
+R82_H="$H" VFIO_DYNAMIC_DIR="$H/out/s3state" PATH="$H/s3bin:/usr/bin:/bin" \
+  bash "$H/s3worker.sh" manual >/dev/null 2>&1 || true
+ck_grep "28q the sequence fires: RTC alarm then systemd suspend" "systemctl-args: suspend" "$H/out/s3-calls"
+ck_grep "28r the alarm is RTC-only (mode no)" "rtcwake-args: -m no -s 10" "$H/out/s3-calls"
+ck_grep "28s the live card PASSES the post-resume health check (recorded)" "PASS vendor=" "$H/out/s3state/s3-test-pass.log"
+_n_s3="$(grep -c "rtcwake-args" "$H/out/s3-calls" 2>/dev/null || echo 0)"
+R82_H="$H" VFIO_DYNAMIC_DIR="$H/out/s3state" PATH="$H/s3bin:/usr/bin:/bin" \
+  bash "$H/s3worker.sh" manual >/dev/null 2>&1 || true
+_n_s3b="$(grep -c "rtcwake-args" "$H/out/s3-calls" 2>/dev/null || echo 0)"
+if [[ "$_n_s3" == "_n_s3b" || "$_n_s3" == "$_n_s3b" ]]; then
+  printf 'PASS: 28t the 600s cooldown blocks a second cycle\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 28t the second run cycled again (%s -> %s)\n' "$_n_s3" "$_n_s3b" >&2; FAIL=$((FAIL+1)); FAILED+=("28t s3 cooldown")
 fi
 
 echo

@@ -308,6 +308,47 @@ assert_contains_file \
   "R100 the revert dispatch guards + removes the pin" \
   'if _menu_vm_guarded "Remove vBIOS ROM pin" ""; then' \
   "$VFIO_SCRIPT"
+# --- R101: the VM maintenance mode (smart toggle + remember/restore) ---
+assert_contains_file \
+  "R101 the maintenance smart toggle is defined" \
+  'maintenance_mode_toggle()' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R101 the per-VM remember flag (write BEFORE any change)" \
+  'maintenance-mode.$_dom' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R101 the video model is remembered for the exact revert" \
+  'video_model=%s' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R101 enable reuses the proven virtio boot-display patcher" \
+  '_lg_set_vm_display_live_attach "$_tmp"' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R101 the video-restore patcher is defined" \
+  '_maintenance_video_restore()' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R101 a failed revert KEEPS the flag (retries next run)" \
+  'flag kept — re-run' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R101 actions journal under the shared vfio-dynamic tag" \
+  'logger -t vfio-dynamic -- "maintenance: on' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R101 the CLI mode is parsed" \
+  'MODE="maintenance-mode"' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R101 the Modify-VM menu offers maintenance mode" \
+  'Maintenance mode (boot on the virtio display' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R101 remove_live_attach sweeps the remember flags" \
+  'rm -f "${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic}"/maintenance-mode.*' \
+  "$VFIO_SCRIPT"
 
 # --- Static wiring: generated live-attach helper script ---
 helper_block="$(sed -n '/write_file_atomic "$LIVE_ATTACH_HELPER" 0755 "root:root" <<.HELPEREOF./,/^HELPEREOF$/p' "$VFIO_SCRIPT")"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vm-tui-harness.sh — the consolidated R82-R100 validation suite for the
+# vm-tui-harness.sh — the consolidated R82-R101 validation suite for the
 # built-in VM manager, the Looking Glass integration, and the debug
 # windows (relocated into the repo at R95 after /tmp wiped the scratch
 # harness TWICE in one arc; the scratch dir is now a per-run mktemp).
@@ -51,6 +51,8 @@
 #      doctor watchdog status line (statics + the block-23 sandbox re-drive).
 #   25. (R100) the vBIOS ROM pin in the Modify-VM TUI (apply + revert + the
 #      per-VM state helper, incl. a functional stub-enumerator unit).
+#   26. (R101) the VM maintenance mode (smart toggle + remember/restore +
+#      tray/menu/CLI wiring, incl. a functional video-restore patcher unit).
 # Scratch: a per-run mktemp dir (cleaned on exit); zero host side effects.
 set -uo pipefail
 
@@ -843,6 +845,60 @@ VEOF
 bash "$H/out/vbios-run.sh" "$H/vbiosfn.sh" > "$H/out/vbios-state.out" 2>&1 || true
 ck_grep "25i the state helper reports a pinned VM with its rom file" "GAMING: pinned (/VBIOS/fake.rom)" "$H/out/vbios-state.out"
 ck_grep "25j the state helper reports a romless VM honestly" "LABVM: not pinned" "$H/out/vbios-state.out"
+
+# 26 (R101): the VM MAINTENANCE MODE — the safe-service mode wired everywhere
+# the hotplug toggle lives. ON: GPU away (hotplug fragments) + <video> ->
+# virtio boot display; the current mode + video are REMEMBERED FIRST (R96
+# pattern) and the next run restores them exactly. Statics + a functional
+# unit of the video-restore patcher (none-restore strips attrs per the RNG
+# rule; virtio-restore re-applies stored attrs; idempotent rc 3).
+ck_grep "26a the smart toggle is defined" 'maintenance_mode_toggle()' "$REPO/vfio.sh"
+ck_grep "26b the per-VM remember flag (R96 pattern)" 'maintenance-mode.$_dom' "$REPO/vfio.sh"
+ck_grep "26c the video model is remembered" 'video_model=%s' "$REPO/vfio.sh"
+ck_grep "26d enable reuses the proven virtio boot-display patcher" '_lg_set_vm_display_live_attach "$_tmp"' "$REPO/vfio.sh"
+ck_grep "26e the video-restore patcher is defined" '_maintenance_video_restore()' "$REPO/vfio.sh"
+ck_grep "26f a failed revert KEEPS the flag (retries)" 'flag kept — re-run' "$REPO/vfio.sh"
+ck_grep "26g actions journal under the shared tag" 'logger -t vfio-dynamic -- "maintenance: on' "$REPO/vfio.sh"
+ck_grep "26h the tray menu entry exists" 'maint_act = menu.addAction("Maintenance mode…")' "$REPO/vfio.sh"
+ck_grep "26i the tray label shows the current state" 'Maintenance mode (currently %s)' "$REPO/vfio.sh"
+ck_grep "26j the tray pkexec call" 'subprocess.call(["pkexec", VFIO_BIN, "--maintenance-mode"])' "$REPO/vfio.sh"
+ck_grep "26k the CLI mode is parsed" 'MODE="maintenance-mode"' "$REPO/vfio.sh"
+ck_grep "26l the Modify-VM menu entry exists" 'Maintenance mode (boot on the virtio display' "$REPO/vfio.sh"
+ck_grep "26m the maintenance polkit action exists" 'LIVE_ATTACH_MAINT_POLKIT_ACTION="dev.vfio.maintenance-mode"' "$REPO/vfio.sh"
+ck_grep "26n remove_live_attach sweeps the flags" 'rm -f "${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic}"/maintenance-mode.*' "$REPO/vfio.sh"
+# 26o-26q functional: the video-restore patcher VERBATIM against a fake VM
+# XML — restore-to-none strips every attr (the libvirt RNG rule), a second
+# identical call exits 3 (idempotent — nothing to define), and a
+# restore-to-virtio re-applies the stored attrs.
+sed -n '/^_maintenance_video_restore()/,/^}/p' "$REPO/vfio.sh" > "$H/maintfn.sh"
+cat > "$H/out/maint-video.xml" <<'MXEOF'
+<domain type='kvm'>
+  <name>testvm</name>
+  <devices>
+    <video>
+      <model type='virtio' heads='1' primary='yes'/>
+    </video>
+  </devices>
+</domain>
+MXEOF
+_rc=0; bash -c "source '$H/maintfn.sh'; _maintenance_video_restore '$H/out/maint-video.xml' none ''" || _rc=$?
+if [[ "$_rc" == "0" ]] && grep -qF '<model type="none" />' "$H/out/maint-video.xml"; then
+  printf 'PASS: 26o restore-to-none strips every attr (RNG rule)\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 26o restore-to-none rc=%s, xml: %s\n' "$_rc" "$(grep -o "<model[^>]*" "$H/out/maint-video.xml" 2>/dev/null || echo none)" >&2; FAIL=$((FAIL+1)); FAILED+=("26o restore to none")
+fi
+_rc=0; bash -c "source '$H/maintfn.sh'; _maintenance_video_restore '$H/out/maint-video.xml' none ''" || _rc=$?
+if [[ "$_rc" == "3" ]]; then
+  printf 'PASS: 26p the restore is idempotent (rc 3 when already exact)\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 26p idempotent re-run rc=%s (wanted 3)\n' "$_rc" >&2; FAIL=$((FAIL+1)); FAILED+=("26p restore idempotent")
+fi
+_rc=0; bash -c "source '$H/maintfn.sh'; _maintenance_video_restore '$H/out/maint-video.xml' virtio \"heads='1';primary='yes'\"" || _rc=$?
+if [[ "$_rc" == "0" ]] && grep -qF '<model type="virtio" heads="1" primary="yes" />' "$H/out/maint-video.xml"; then
+  printf 'PASS: 26q restore-to-virtio re-applies the stored attrs\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 26q restore-to-virtio rc=%s, xml: %s\n' "$_rc" "$(grep -o "<model[^>]*" "$H/out/maint-video.xml" 2>/dev/null || echo none)" >&2; FAIL=$((FAIL+1)); FAILED+=("26q restore to virtio")
+fi
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"

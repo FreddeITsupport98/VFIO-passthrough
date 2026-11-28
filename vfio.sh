@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R100 — bumped on every change; the full history is in changelog.md.
+# Revision: R101 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -810,7 +810,26 @@ SCRIPT_NAME="$(basename "$0")"
 # shared guard). Scope note kept honest in the menu: cold attach (hotplug
 # OFF) only — with hotplug ON the card arrives after Windows boots, so
 # firmware screens can never appear on it.
-SCRIPT_REVISION="R100"
+# R101 (the user request: "add to py notifier same as hotplug add maitence
+# mode mean switching grafic to virtio and revert to none as remmaber last
+# make it smart and error hadnling good"): MAINTENANCE MODE — the safe-
+# service mode for the VM. ON: each shut-off guest-GPU VM is flipped to
+# hotplug-on (the GPU fully away — the RX card is NEVER touched) and its
+# <video> is switched to a virtio-gpu boot display, so Windows boots on the
+# emulated display (SPICE console) — safe for Windows updates, GPU driver
+# installs and disk work. The CURRENT hotplug mode + the exact video model
+# are REMEMBERED FIRST (per-VM flag ${VFIO_DYNAMIC_DIR:-/var/lib/vfio-
+# dynamic}/maintenance-mode.<dom>, the R96 write-before-any-change pattern)
+# and the next run RESTORES them exactly (flag cleared only on full success
+# — a failed revert retries). Smart per-VM toggle (flag present -> revert,
+# absent -> enable); running VMs skipped; unknown mode refused; every virsh
+# call timeout-bounded (R97); actions journal-logged under vfio-dynamic
+# ("maintenance:") so they show in the all-tags debug window. Wired EVERY-
+# WHERE the hotplug toggle lives: the PySide6 tray notifier (menu entry +
+# state-aware label + confirm + notify, its own polkit action), Modify VM ->
+# Apply to VM, and the --maintenance-mode CLI flag. Swept by remove_live_
+# attach (--reset / --install-early-binding, the uninstaller rule).
+SCRIPT_REVISION="R101"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -984,6 +1003,10 @@ LIVE_ATTACH_MODE_FILE="/var/lib/vfio-dynamic/live-attach-mode"
 LIVE_ATTACH_TRAY="/usr/local/bin/vfio-hotplug-tray"
 LIVE_ATTACH_POLKIT="/usr/share/polkit-1/actions/dev.vfio.live-attach-toggle.policy"
 LIVE_ATTACH_POLKIT_ACTION="dev.vfio.live-attach-toggle"
+# R101: the maintenance-mode tray toggle's own polkit action (same pkexec
+# scoping pattern as the hotplug toggle above).
+LIVE_ATTACH_MAINT_POLKIT="/usr/share/polkit-1/actions/dev.vfio.maintenance-mode.policy"
+LIVE_ATTACH_MAINT_POLKIT_ACTION="dev.vfio.maintenance-mode"
 # Reboot-persistent hugepages re-reserve (ultimate-perf only): after a host
 # reboot /proc/sys/vm/nr_hugepages resets to 0, but the per-VM ownership files
 # (*_perf_hugepages_owned.txt) persist in the perf backup dir. Without a
@@ -1189,7 +1212,7 @@ RESET_FULL=0   # 1=--reset also removes the self-installed vfio CLI + completion
 RECOMMENDED_MODE=0   # 1=--recommended: auto-apply vendor-aware recommended answers to every wizard prompt after the GPU pick (R39)
 DEBUG_CMDLINE_TOKENS=0
 DEBUG_CMDLINE_TOKENS_ENTRY_FILTER=""
-MODE="install"   # install | verify | detect | sync-bls-only | debug-cmdline-tokens | verify-bls-sync | verify-bls-nosnapper | create-fallback-entry | self-test | health-check | reset | reset-usb-mitigation | reset-systemd-boot-entries | usb-mitigation-status | doctor | install-doctor-timer | remove-doctor-timer | disable-bootlog | install-bootlog | install-graphics-daemon | install-dynamic-binding | install-early-binding | install-stealth-vm-tuning | install-live-attach | live-attach-on | live-attach-off | live-attach-toggle | live-attach-status | install-virtio-win-guest-agent | install-ultimate-perf-vm-tuning | reset-ultimate-perf-vm-tuning | install-looking-glass | remove-looking-glass | install-looking-glass-client | remove-looking-glass-client | menu | vm-tui | install-self | uninstall-self | completion printers | install-lg-autostart | remove-lg-autostart | unstuck
+MODE="install"   # install | verify | detect | sync-bls-only | debug-cmdline-tokens | verify-bls-sync | verify-bls-nosnapper | create-fallback-entry | self-test | health-check | reset | reset-usb-mitigation | reset-systemd-boot-entries | usb-mitigation-status | doctor | install-doctor-timer | remove-doctor-timer | disable-bootlog | install-bootlog | install-graphics-daemon | install-dynamic-binding | install-early-binding | install-stealth-vm-tuning | install-live-attach | live-attach-on | live-attach-off | live-attach-toggle | live-attach-status | install-virtio-win-guest-agent | install-ultimate-perf-vm-tuning | reset-ultimate-perf-vm-tuning | install-looking-glass | remove-looking-glass | install-looking-glass-client | remove-looking-glass-client | menu | vm-tui | install-self | uninstall-self | completion printers | install-lg-autostart | remove-lg-autostart | unstuck | maintenance-mode
 BOOT_VGA_POLICY_OVERRIDE=""   # AUTO | STRICT (empty = use script default)
 GRAPHICS_PROTOCOL_OVERRIDE="" # AUTO | X11 | WAYLAND (empty = auto-detect)
 AMD_RUNPM_OVERRIDE=""         # 1=force add, 0=force skip, empty=prompt (install mode only)
@@ -2023,7 +2046,7 @@ print_fish_completion() {
 # fish completion for $cmd (generated by $SCRIPT_NAME)
 complete -c $cmd -f
 # On bare-space TAB (current token has no leading dash) list every flag; once a dash is typed the per-flag -l lines below take over (with descriptions + argument completions).
-complete -c $cmd -n "string match -vq -- '-*' (commandline -ct)" -a "--help --debug --dry-run --no-tui --vm-tui --vm-manager --tui --yes --install-lg-autostart --remove-lg-autostart --boot-vga-policy --graphics-protocol --graphics-daemon-interval --no-graphics-daemon --amd-runpm --no-amd-runpm --amd-noretry --no-amd-noretry --amd-disable-idle-d3 --no-amd-disable-idle-d3 --amd-pcie-port-pm-off --no-amd-pcie-port-pm-off --amd-rebar --no-amd-rebar --binding-mode --stealth-vm-tuning --no-stealth-vm-tuning --vbios --no-vbios --live-attach --no-live-attach --install-dynamic-binding --install-early-binding --install-live-attach --live-attach-on --live-attach-off --live-attach-toggle --live-attach-status --install-virtio-win-guest-agent --install-looking-glass --remove-looking-glass --install-looking-glass-client --remove-looking-glass-client --menu --install-self --uninstall-self --install-stealth-vm-tuning --reset-stealth-vm-tuning --install-ultimate-perf-vm-tuning --reset-ultimate-perf-vm-tuning --ultimate-perf-hugepages --no-ultimate-perf-hugepages --ultimate-perf-virtio-disk --no-ultimate-perf-virtio-disk --ultimate-perf-virtio-net --no-ultimate-perf-virtio-net --ultimate-perf-vm-tuning --no-ultimate-perf-vm-tuning --verify --detect --sync-bls-only --debug-cmdline-tokens --entry --verify-bls-sync --verify-bls-nosnapper --create-fallback-entry --print-effective-config --json --self-test --health-check --health-check-previous --health-check-all --usb-health-check --reset --full --recommended --reset-usb-mitigation --reset-systemd-boot-entries --disable-bootlog --boot-remove --remove-bootlog --install-bootlog --install-graphics-daemon --install-usb-bt-mitigation --usb-mitigation-status --doctor --install-doctor-timer --remove-doctor-timer --unstuck --print-fish-completion --print-bash-completion --print-zsh-completion"
+complete -c $cmd -n "string match -vq -- '-*' (commandline -ct)" -a "--help --debug --dry-run --no-tui --vm-tui --vm-manager --tui --yes --install-lg-autostart --remove-lg-autostart --boot-vga-policy --graphics-protocol --graphics-daemon-interval --no-graphics-daemon --amd-runpm --no-amd-runpm --amd-noretry --no-amd-noretry --amd-disable-idle-d3 --no-amd-disable-idle-d3 --amd-pcie-port-pm-off --no-amd-pcie-port-pm-off --amd-rebar --no-amd-rebar --binding-mode --stealth-vm-tuning --no-stealth-vm-tuning --vbios --no-vbios --live-attach --no-live-attach --install-dynamic-binding --install-early-binding --install-live-attach --live-attach-on --live-attach-off --live-attach-toggle --live-attach-status --install-virtio-win-guest-agent --install-looking-glass --remove-looking-glass --install-looking-glass-client --remove-looking-glass-client --menu --install-self --uninstall-self --install-stealth-vm-tuning --reset-stealth-vm-tuning --install-ultimate-perf-vm-tuning --reset-ultimate-perf-vm-tuning --ultimate-perf-hugepages --no-ultimate-perf-hugepages --ultimate-perf-virtio-disk --no-ultimate-perf-virtio-disk --ultimate-perf-virtio-net --no-ultimate-perf-virtio-net --ultimate-perf-vm-tuning --no-ultimate-perf-vm-tuning --verify --detect --sync-bls-only --debug-cmdline-tokens --entry --verify-bls-sync --verify-bls-nosnapper --create-fallback-entry --print-effective-config --json --self-test --health-check --health-check-previous --health-check-all --usb-health-check --reset --full --recommended --reset-usb-mitigation --reset-systemd-boot-entries --disable-bootlog --boot-remove --remove-bootlog --install-bootlog --install-graphics-daemon --install-usb-bt-mitigation --usb-mitigation-status --doctor --install-doctor-timer --remove-doctor-timer --unstuck --maintenance-mode --print-fish-completion --print-bash-completion --print-zsh-completion"
 complete -c $cmd -s h -l help -d 'Show help'
 complete -c $cmd -l debug -d 'Enable verbose debug logging'
 complete -c $cmd -l dry-run -d 'Show actions without changing the system'
@@ -2113,6 +2136,7 @@ complete -c $cmd -l doctor -d 'One-shot health report: self-test + verify + live
 complete -c $cmd -l install-doctor-timer -d 'Install the daily vfio --doctor health-check timer (logs to /var/log/vfio-doctor.log; notifies on ATTENTION)'
 complete -c $cmd -l remove-doctor-timer -d 'Remove the daily doctor timer (monitor + service + timer; log left in place)'
 complete -c $cmd -l unstuck -d 'Detect + heal a wedged libvirt NOW (hung hooks / unresponsive daemon); the watchdog timer does it automatically every 2 minutes'
+complete -c $cmd -l maintenance-mode -d 'Smart maintenance toggle: boot the VM on the virtio display with the GPU away (Windows updates/driver work); remembers + restores the previous mode'
 complete -c $cmd -l print-fish-completion -d 'Print fish completion script'
 complete -c $cmd -l print-bash-completion -d 'Print bash completion script'
 complete -c $cmd -l print-zsh-completion -d 'Print zsh completion script'
@@ -2128,7 +2152,7 @@ _vfio_sh_complete() {
   COMPREPLY=()
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  opts="--help -h --debug --dry-run --no-tui --vm-tui --vm-manager --tui --yes --install-lg-autostart --remove-lg-autostart --boot-vga-policy --graphics-protocol --graphics-daemon-interval --no-graphics-daemon --amd-runpm --no-amd-runpm --amd-noretry --no-amd-noretry --amd-disable-idle-d3 --no-amd-disable-idle-d3 --amd-pcie-port-pm-off --no-amd-pcie-port-pm-off --amd-rebar --no-amd-rebar --binding-mode --stealth-vm-tuning --no-stealth-vm-tuning --vbios --no-vbios --live-attach --no-live-attach --verify --detect --sync-bls-only --debug-cmdline-tokens --entry --verify-bls-sync --verify-bls-nosnapper --create-fallback-entry --print-effective-config --json --self-test --health-check --health-check-previous --health-check-all --usb-health-check --reset --full --reset-usb-mitigation --reset-systemd-boot-entries --recommended --reset-stealth-vm-tuning --install-ultimate-perf-vm-tuning --reset-ultimate-perf-vm-tuning --ultimate-perf-hugepages --no-ultimate-perf-hugepages --ultimate-perf-virtio-disk --no-ultimate-perf-virtio-disk --ultimate-perf-virtio-net --no-ultimate-perf-virtio-net --ultimate-perf-vm-tuning --no-ultimate-perf-vm-tuning --disable-bootlog --boot-remove --remove-bootlog --install-bootlog --install-graphics-daemon --install-dynamic-binding --install-early-binding --install-live-attach --live-attach-on --live-attach-off --live-attach-toggle --live-attach-status --install-virtio-win-guest-agent --install-looking-glass --remove-looking-glass --install-looking-glass-client --remove-looking-glass-client --menu --install-self --uninstall-self --install-stealth-vm-tuning --install-usb-bt-mitigation --usb-mitigation-status --doctor --install-doctor-timer --remove-doctor-timer --unstuck --print-fish-completion --print-bash-completion --print-zsh-completion"
+  opts="--help -h --debug --dry-run --no-tui --vm-tui --vm-manager --tui --yes --install-lg-autostart --remove-lg-autostart --boot-vga-policy --graphics-protocol --graphics-daemon-interval --no-graphics-daemon --amd-runpm --no-amd-runpm --amd-noretry --no-amd-noretry --amd-disable-idle-d3 --no-amd-disable-idle-d3 --amd-pcie-port-pm-off --no-amd-pcie-port-pm-off --amd-rebar --no-amd-rebar --binding-mode --stealth-vm-tuning --no-stealth-vm-tuning --vbios --no-vbios --live-attach --no-live-attach --verify --detect --sync-bls-only --debug-cmdline-tokens --entry --verify-bls-sync --verify-bls-nosnapper --create-fallback-entry --print-effective-config --json --self-test --health-check --health-check-previous --health-check-all --usb-health-check --reset --full --reset-usb-mitigation --reset-systemd-boot-entries --recommended --reset-stealth-vm-tuning --install-ultimate-perf-vm-tuning --reset-ultimate-perf-vm-tuning --ultimate-perf-hugepages --no-ultimate-perf-hugepages --ultimate-perf-virtio-disk --no-ultimate-perf-virtio-disk --ultimate-perf-virtio-net --no-ultimate-perf-virtio-net --ultimate-perf-vm-tuning --no-ultimate-perf-vm-tuning --disable-bootlog --boot-remove --remove-bootlog --install-bootlog --install-graphics-daemon --install-dynamic-binding --install-early-binding --install-live-attach --live-attach-on --live-attach-off --live-attach-toggle --live-attach-status --install-virtio-win-guest-agent --install-looking-glass --remove-looking-glass --install-looking-glass-client --remove-looking-glass-client --menu --install-self --uninstall-self --install-stealth-vm-tuning --install-usb-bt-mitigation --usb-mitigation-status --doctor --install-doctor-timer --remove-doctor-timer --unstuck --maintenance-mode --print-fish-completion --print-bash-completion --print-zsh-completion"
 
   if [[ "\$prev" == "--tui" ]]; then
     COMPREPLY=(\$(compgen -W "whiptail dialog" -- "\$cur"))
@@ -2254,6 +2278,7 @@ _vfio_sh_complete() {
     '--install-doctor-timer[Install the daily vfio --doctor health-check timer (logs to /var/log/vfio-doctor.log; notifies on ATTENTION)]' \\
     '--remove-doctor-timer[Remove the daily doctor timer (monitor + service + timer; log left in place)]' \\
     '--unstuck[Detect + heal a wedged libvirt NOW (hung hooks / unresponsive daemon); the watchdog timer does it automatically every 2 minutes]' \\
+    '--maintenance-mode[Smart maintenance toggle: boot the VM on the virtio display with the GPU away; remembers + restores the previous mode]' \\
     '--print-fish-completion[Print fish completion script]' \\
     '--print-bash-completion[Print bash completion script]' \\
     '--print-zsh-completion[Print zsh completion script]'
@@ -2896,7 +2921,7 @@ prompt_yn() {
 usage() {
   say "Revision: $SCRIPT_REVISION"
   cat <<EOF
-Usage: $SCRIPT_NAME [--debug] [--dry-run] [--no-tui] [--vm-tui|--vm-manager [command] [domain]] [--tui whiptail|dialog] [--yes] [--install-lg-autostart] [--remove-lg-autostart] [--boot-vga-policy auto|strict] [--graphics-protocol auto|x11|wayland] [--graphics-daemon-interval seconds] [--no-graphics-daemon] [--binding-mode early|dynamic] [--stealth-vm-tuning] [--no-stealth-vm-tuning] [--vbios] [--no-vbios] [--live-attach] [--no-live-attach] [--verify] [--detect] [--sync-bls-only] [--debug-cmdline-tokens] [--entry pattern] [--verify-bls-sync] [--verify-bls-nosnapper] [--create-fallback-entry] [--print-effective-config] [--json] [--self-test] [--health-check] [--health-check-previous] [--health-check-all] [--usb-health-check] [--reset] [--full] [--reset-usb-mitigation] [--reset-systemd-boot-entries] [--recommended] [--disable-bootlog] [--boot-remove] [--remove-bootlog] [--install-bootlog] [--install-graphics-daemon] [--install-dynamic-binding] [--install-early-binding] [--install-live-attach] [--live-attach-on] [--live-attach-off] [--live-attach-toggle] [--live-attach-status] [--install-virtio-win-guest-agent] [--install-looking-glass] [--remove-looking-glass] [--install-looking-glass-client] [--remove-looking-glass-client] [--menu] [--install-self] [--uninstall-self] [--install-stealth-vm-tuning] [--install-ultimate-perf-vm-tuning] [--reset-ultimate-perf-vm-tuning] [--ultimate-perf-hugepages] [--no-ultimate-perf-hugepages] [--ultimate-perf-virtio-disk] [--no-ultimate-perf-virtio-disk] [--ultimate-perf-virtio-net] [--no-ultimate-perf-virtio-net] [--ultimate-perf-vm-tuning] [--no-ultimate-perf-vm-tuning] [--install-usb-bt-mitigation] [--usb-mitigation-status] [--doctor] [--install-doctor-timer] [--remove-doctor-timer] [--unstuck] [--print-fish-completion] [--print-bash-completion] [--print-zsh-completion]
+Usage: $SCRIPT_NAME [--debug] [--dry-run] [--no-tui] [--vm-tui|--vm-manager [command] [domain]] [--tui whiptail|dialog] [--yes] [--install-lg-autostart] [--remove-lg-autostart] [--boot-vga-policy auto|strict] [--graphics-protocol auto|x11|wayland] [--graphics-daemon-interval seconds] [--no-graphics-daemon] [--binding-mode early|dynamic] [--stealth-vm-tuning] [--no-stealth-vm-tuning] [--vbios] [--no-vbios] [--live-attach] [--no-live-attach] [--verify] [--detect] [--sync-bls-only] [--debug-cmdline-tokens] [--entry pattern] [--verify-bls-sync] [--verify-bls-nosnapper] [--create-fallback-entry] [--print-effective-config] [--json] [--self-test] [--health-check] [--health-check-previous] [--health-check-all] [--usb-health-check] [--reset] [--full] [--reset-usb-mitigation] [--reset-systemd-boot-entries] [--recommended] [--disable-bootlog] [--boot-remove] [--remove-bootlog] [--install-bootlog] [--install-graphics-daemon] [--install-dynamic-binding] [--install-early-binding] [--install-live-attach] [--live-attach-on] [--live-attach-off] [--live-attach-toggle] [--live-attach-status] [--install-virtio-win-guest-agent] [--install-looking-glass] [--remove-looking-glass] [--install-looking-glass-client] [--remove-looking-glass-client] [--menu] [--install-self] [--uninstall-self] [--install-stealth-vm-tuning] [--install-ultimate-perf-vm-tuning] [--reset-ultimate-perf-vm-tuning] [--ultimate-perf-hugepages] [--no-ultimate-perf-hugepages] [--ultimate-perf-virtio-disk] [--no-ultimate-perf-virtio-disk] [--ultimate-perf-virtio-net] [--no-ultimate-perf-virtio-net] [--ultimate-perf-vm-tuning] [--no-ultimate-perf-vm-tuning] [--install-usb-bt-mitigation] [--usb-mitigation-status] [--doctor] [--install-doctor-timer] [--remove-doctor-timer] [--unstuck] [--maintenance-mode] [--print-fish-completion] [--print-bash-completion] [--print-zsh-completion]
 
   With NO arguments: launches the interactive menu (same as --menu) — pick an
   action (full configure, switch binding, live-attach, verify, reset, …).
@@ -2981,6 +3006,10 @@ Usage: $SCRIPT_NAME [--debug] [--dry-run] [--no-tui] [--vm-tui|--vm-manager [com
   --json            With --detect, print machine-readable JSON only (tri-state values: WORKS / NOT_WORK / NOT_PRESENT).
                    With --debug-cmdline-tokens, emit machine-readable JSON debug lines. With --live-attach-status, emit a JSON object (installed + mode + vms[]) instead of the KEY=value lines.
   --self-test       Run automated checks for common issues (awk compatibility, PipeWire access) and exit.
+  --maintenance-mode Smart maintenance toggle: boot the VM on the emulated virtio display with
+                   the GPU fully away (safe for Windows updates / GPU driver installs — the RX card
+                   is never touched); remembers the current hotplug mode + video model and restores
+                   them exactly on the next run. Same action toggles on/off.
   --unstuck         Detect + heal a wedged libvirt NOW (the GPU-freeze class: hung hook
                    processes / an unresponsive virtqemud) — kills hung hooks, restarts the
                    daemon only when a probe fails, and notifies. The watchdog timer (installed
@@ -3616,6 +3645,9 @@ parse_args() {
         ;;
       --unstuck)
         MODE="unstuck"
+        ;;
+      --maintenance-mode)
+        MODE="maintenance-mode"
         ;;
       --print-fish-completion)
         MODE="print-fish-completion"
@@ -14486,6 +14518,249 @@ live_attach_toggle() {
   return 0
 }
 
+# R101: restore the VM's <video><model/> to a REMEMBERED type + attrs (the
+# maintenance revert). 'none' carries ONLY type (the libvirt RNG rule from
+# _lg_set_vm_display_none); other types get the stored attrs back (k=v;k=v
+# pairs) plus heads=1/primary=yes defaults when none were stored. An unknown
+# remembered type falls back to 'none' (the safe default). Idempotent: exit 3
+# when the model already matches exactly (nothing to define).
+_maintenance_video_restore() {
+  local _xml_file="$1" _vtype="$2" _vattrs="${3:-}"
+  python3 - "$_xml_file" "$_vtype" "$_vattrs" <<'PYMEOF'
+import sys, xml.etree.ElementTree as ET
+path, vtype, vattrs = sys.argv[1], sys.argv[2], sys.argv[3]
+if vtype not in ("none", "virtio", "qxl", "bochs", "vga", "cirrus",
+                 "ramfb", "virtio-gpu", "parallels", "sdl"):
+    vtype = "none"
+tree = ET.parse(path); root = tree.getroot()
+devices = root.find('devices')
+if devices is None:
+    sys.exit(1)
+want = {"type": vtype}
+for pair in (vattrs or "").split(";"):
+    pair = pair.strip()
+    if "=" in pair:
+        k, v = pair.split("=", 1)
+        k = k.strip(); v = v.strip().strip("'")
+        if k and k != "type":
+            want[k] = v
+if vtype == "none":
+    want = {"type": "none"}
+else:
+    want.setdefault("heads", "1")
+    want.setdefault("primary", "yes")
+video = devices.find('video')
+model = video.find('model') if video is not None else None
+cur = dict(model.attrib) if model is not None else None
+if cur == want:
+    sys.exit(3)
+if video is None:
+    video = ET.SubElement(devices, 'video')
+if model is None:
+    model = ET.SubElement(video, 'model')
+model.attrib.clear()
+for k, v in want.items():
+    model.set(k, v)
+tree.write(path)
+sys.exit(0)
+PYMEOF
+}
+
+# R101: enable maintenance for ONE shut-off guest-GPU VM. Writes the
+# remember flag FIRST (R96: before any change, so a crash mid-change still
+# reverts), then flips the GPU out if hotplug-off (profile_apply_mode on —
+# the proven fragment path), then switches <video> to the virtio boot
+# display (the proven _lg_set_vm_display_live_attach patcher: virtio +
+# free-root-port pinning + the LG spice input block, idempotent rc 3).
+# Error handling: a failed video define KEEPS the flag (re-run reverts);
+# a failed GPU flip warns but continues (maintenance display still safe).
+_maintenance_enable_vm() {
+  local _dom="$1" _xml="$2" _flag="$3"
+  local _st _rec _model_type _model_attrs _tmp _rc
+  _st="$(timeout 10 virsh -c qemu:///system domstate "$_dom" 2>/dev/null | head -1 || true)"
+  if [[ "$_st" != "shut off" ]]; then
+    note "  '$_dom': running ($_st) — shut it off and re-run to enable maintenance."
+    return 1
+  fi
+  profile_recognize "$_dom" >/dev/null 2>&1 || true
+  _rec="${_LA_REC_MODE:-unknown}"
+  if [[ "$_rec" == "unknown" ]]; then
+    note "  '$_dom': REFUSE — recognized mode is unknown (no GPU hostdev and no saved fragment)."
+    note "        Run: sudo $SCRIPT_NAME --install-live-attach (VM shut off, GPU in its XML) first."
+    return 1
+  fi
+  _model_type="$(grep -o "<model type='[^']*'" <<<"$_xml" | head -1 | cut -d"'" -f2 || true)"
+  [[ -n "$_model_type" ]] || _model_type="none"
+  _model_attrs="$(grep -o "<model type='[^']*'[^>]*" <<<"$_xml" | head -1 | sed "s/^<model type='[^']*'//" | grep -o "[a-z]*='[^']*'" | tr '\n' ';' || true)"
+  mkdir -p "$(dirname "$_flag")" 2>/dev/null || true
+  if ! printf 'mode=%s\nvideo_model=%s\nvideo_attrs=%s\nstarted=%s\n' "$_rec" "$_model_type" "${_model_attrs:-}" "$(date -Is 2>/dev/null || echo unknown)" >"$_flag" 2>/dev/null; then
+    note "  '$_dom': cannot write the remember flag ($_flag); NOT changing anything."
+    return 1
+  fi
+  note "  '$_dom': recognized=$_rec video=$_model_type — remembered; enabling maintenance..."
+  if [[ "$_rec" == "off" ]]; then
+    if profile_apply_mode "$_dom" on; then
+      say "  ✔ '$_dom': GPU moved out (hotplug on) for maintenance"
+    else
+      note "  WARN: '$_dom': could not move the GPU out; the display is maintenance but the card stays attached."
+      note "        Re-run, or toggle hotplug on first: sudo $SCRIPT_NAME --live-attach-on"
+    fi
+  fi
+  _tmp="$(mktemp)"
+  printf '%s' "$(timeout 15 virsh -c qemu:///system dumpxml "$_dom" 2>/dev/null || true)" >"$_tmp"
+  _rc=0; _lg_set_vm_display_live_attach "$_tmp" || _rc=$?
+  if (( _rc == 0 || _rc == 3 )); then
+    if (( _rc == 0 )); then
+      if virt-xml-validate "$_tmp" >/dev/null 2>&1; then
+        if (( DRY_RUN )); then
+          note "  Dry run: '$_dom' video -> virtio (not defined)."
+        elif timeout 20 virsh -c qemu:///system define "$_tmp" >/dev/null 2>&1; then
+          say "  ✔ '$_dom': video -> virtio boot display (maintenance)"
+        else
+          note "  ERROR: '$_dom': virsh define failed (video); the remember flag stays — re-run to revert."
+          rm -f "$_tmp" 2>/dev/null || true; return 1
+        fi
+      else
+        note "  ERROR: '$_dom': patched video XML failed virt-xml-validate; NOT defining (flag stays — re-run to revert)."
+        rm -f "$_tmp" 2>/dev/null || true; return 1
+      fi
+    fi
+  else
+    note "  ERROR: '$_dom': the virtio display patcher failed (rc=$_rc); the remember flag stays — re-run to revert."
+    rm -f "$_tmp" 2>/dev/null || true; return 1
+  fi
+  rm -f "$_tmp" 2>/dev/null || true
+  command -v logger >/dev/null 2>&1 && logger -t vfio-dynamic -- "maintenance: on domain=$_dom remembered_mode=$_rec remembered_video=$_model_type" 2>/dev/null || true
+  say "  ✔ '$_dom': maintenance ON (GPU away, virtio display; remembered: mode=$_rec video=$_model_type)"
+  return 0
+}
+
+# R101: revert maintenance for ONE shut-off guest-GPU VM. Restores the
+# remembered <video> model exactly, then the remembered hotplug mode (only
+# when it differs from the current recognized one), and clears the flag ONLY
+# on full success (R96: a failed revert keeps the flag and retries).
+_maintenance_revert_vm() {
+  local _dom="$1" _flag="$2"
+  local _st _rmode _vtype _vattrs _tmp _rc _cur_rec
+  _st="$(timeout 10 virsh -c qemu:///system domstate "$_dom" 2>/dev/null | head -1 || true)"
+  if [[ "$_st" != "shut off" ]]; then
+    note "  '$_dom': running ($_st) — shut it off and re-run to revert maintenance."
+    return 1
+  fi
+  _rmode="$(awk -F= '/^mode=/{print $2; exit}' "$_flag" 2>/dev/null || true)"
+  _vtype="$(awk -F= '/^video_model=/{print $2; exit}' "$_flag" 2>/dev/null || true)"
+  _vattrs="$(awk -F= '/^video_attrs=/{print $2; exit}' "$_flag" 2>/dev/null || true)"
+  if [[ -z "$_rmode" || -z "$_vtype" ]]; then
+    note "  '$_dom': the maintenance flag is incomplete (missing mode/video) — removing it; restore manually if needed."
+    rm -f "$_flag" 2>/dev/null || true
+    return 1
+  fi
+  note "  '$_dom': reverting (remembered: mode=$_rmode video=$_vtype)..."
+  _tmp="$(mktemp)"
+  printf '%s' "$(timeout 15 virsh -c qemu:///system dumpxml "$_dom" 2>/dev/null || true)" >"$_tmp"
+  _rc=0; _maintenance_video_restore "$_tmp" "$_vtype" "${_vattrs:-}" || _rc=$?
+  if (( _rc == 0 || _rc == 3 )); then
+    if (( _rc == 0 )); then
+      if virt-xml-validate "$_tmp" >/dev/null 2>&1; then
+        if (( DRY_RUN )); then
+          note "  Dry run: '$_dom' video -> $_vtype (not defined)."
+        elif timeout 20 virsh -c qemu:///system define "$_tmp" >/dev/null 2>&1; then
+          say "  ✔ '$_dom': video restored ($_vtype)"
+        else
+          note "  ERROR: '$_dom': virsh define failed (video restore); flag kept — re-run."
+          rm -f "$_tmp" 2>/dev/null || true; return 1
+        fi
+      else
+        note "  ERROR: '$_dom': restored video XML failed virt-xml-validate; flag kept — re-run. Inspect $_tmp"
+        return 1
+      fi
+    fi
+  else
+    note "  ERROR: '$_dom': the video-restore patcher failed (rc=$_rc); flag kept — re-run."
+    rm -f "$_tmp" 2>/dev/null || true; return 1
+  fi
+  rm -f "$_tmp" 2>/dev/null || true
+  profile_recognize "$_dom" >/dev/null 2>&1 || true
+  _cur_rec="${_LA_REC_MODE:-unknown}"
+  if [[ "$_cur_rec" != "$_rmode" && "$_cur_rec" != "unknown" ]]; then
+    if profile_apply_mode "$_dom" "$_rmode"; then
+      say "  ✔ '$_dom': hotplug mode restored ($_rmode)"
+    else
+      note "  WARN: '$_dom': could not restore hotplug mode $_rmode; flag kept — re-run."
+      return 1
+    fi
+  fi
+  rm -f "$_flag" 2>/dev/null || true
+  command -v logger >/dev/null 2>&1 && logger -t vfio-dynamic -- "maintenance: off domain=$_dom restored_mode=$_rmode restored_video=$_vtype" 2>/dev/null || true
+  say "  ✔ '$_dom': maintenance OFF — restored (mode=$_rmode video=$_vtype)"
+  return 0
+}
+
+# R101: MAINTENANCE MODE — the safe-service mode, wired everywhere the
+# hotplug toggle lives (the PySide6 tray notifier, Modify VM -> Apply to VM,
+# and --maintenance-mode). SMART per-VM toggle: a maintenance flag present ->
+# revert to the remembered state; absent -> enable (GPU away via the hotplug
+# fragments + <video> -> virtio boot display). Running VMs are skipped; an
+# unknown recognized mode is refused; every virsh call is timeout-bounded.
+maintenance_mode_toggle() {
+  readable_file "$CONF_FILE" || die "Missing $CONF_FILE. Run --install-dynamic-binding + --install-live-attach first."
+  # shellcheck disable=SC1090
+  . "$CONF_FILE"
+  [[ -n "${GUEST_GPU_BDF:-}" ]] || die "No GUEST_GPU_BDF in $CONF_FILE."
+  have_cmd virsh || die "virsh not available."
+  have_cmd python3 || die "python3 not available (the maintenance XML patchers need it)."
+  if ! grep -Eq '^VFIO_DYNAMIC_LIVE_ATTACH="1"' "$CONF_FILE" 2>/dev/null; then
+    note "Live-attach is not installed (maintenance mode uses its GPU fragment machinery)."
+    note "Run: sudo $SCRIPT_NAME --install-live-attach (with the VM shut off)."
+    return 1
+  fi
+
+  local _state_dir="${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic}"
+  say
+  hdr "Maintenance mode (smart toggle)"
+  note "ON: the VM boots on the emulated virtio display with the GPU fully away — safe for"
+  note "Windows updates, GPU driver installs and disk work (the RX card is never touched)."
+  note "The current hotplug mode + video model are remembered; the next run restores them"
+  note "exactly. Smart per-VM: flag present -> revert, absent -> enable. Running VMs are"
+  note "skipped (shut them off and re-run). Work on the SPICE console while in maintenance"
+  note "(virt-manager's console, or: virt-viewer --connect qemu:///system <domain>)."
+  say
+
+  local _dom _xml _flag _found=0 _acted=0
+  while IFS= read -r _dom; do
+    [[ -n "$_dom" ]] || continue
+    _xml="$(timeout 15 virsh -c qemu:///system dumpxml "$_dom" 2>/dev/null || true)"
+    [[ -n "$_xml" ]] || continue
+    _vm_is_guest_gpu_vm "$_dom" "$_xml" || continue
+    _found=1
+    _flag="$_state_dir/maintenance-mode.$_dom"
+    if [[ -f "$_flag" ]]; then
+      _maintenance_revert_vm "$_dom" "$_flag" || true
+      _acted=1
+    else
+      _maintenance_enable_vm "$_dom" "$_xml" "$_flag" || true
+      _acted=1
+    fi
+  done < <(timeout 15 virsh -c qemu:///system list --all --name 2>/dev/null || true)
+
+  if (( ! _found )); then
+    note "No guest-GPU VMs found; nothing to do."
+    return 0
+  fi
+  say
+  if (( _acted )); then
+    if ls "$_state_dir"/maintenance-mode.* >/dev/null 2>&1; then
+      say "✔ Maintenance mode is ON for the flagged VM(s) — boot the VM and work on the SPICE console."
+      note "Revert (restore the GPU + video exactly as remembered) with the same action: --maintenance-mode."
+    else
+      say "✔ Maintenance mode is OFF — everything restored as remembered."
+    fi
+  else
+    note "No VM was changed (running / refused / errors above)."
+  fi
+  return 0
+}
+
 # R44: machine-readable live-attach status built on RECOGNITION (not just
 # the mode file). Prints: installed, mode_file, gpu (alive|dead|unknown), and
 # per guest-GPU VM: recognized mode, xml_has_gpu, gpu_fragment, vm=<dom>:<state>.
@@ -15625,6 +15900,55 @@ def do_toggle():
     else:
         notify("VFIO hotplug", "Toggle failed (rc=%s). Check: pkexec / polkit / journalctl." % rc, "critical")
 
+def maintenance_active():
+    # R101: True when any per-VM maintenance flag exists. The state dir and
+    # the flags are world-readable (written by `vfio --maintenance-mode on`),
+    # so this needs no root.
+    import glob
+    try:
+        return len(glob.glob("/var/lib/vfio-dynamic/maintenance-mode.*")) > 0
+    except Exception:
+        return False
+
+def do_maintenance():
+    _log("do_maintenance entry active=%s" % maintenance_active())
+    on = maintenance_active()
+    if on:
+        ok = confirm("VFIO maintenance mode",
+                     "Leave maintenance mode?\n\n"
+                     "OFF restores the remembered hotplug mode + video model exactly.\n"
+                     "The VM must be SHUT OFF for the revert.")
+    else:
+        ok = confirm("VFIO maintenance mode",
+                     "Enter maintenance mode?\n\n"
+                     "ON: the VM boots on the emulated virtio display with the GPU fully away\n"
+                     "(safe for Windows updates / GPU driver installs — the RX card is never touched).\n"
+                     "The current mode + video are remembered and restored when you leave.\n"
+                     "The VM must be SHUT OFF. Use the SPICE console (virt-manager) while in maintenance.")
+    _log("do_maintenance confirm=%s" % ok)
+    if not ok:
+        notify("VFIO maintenance", "Cancelled.")
+        _log("do_maintenance cancelled by user")
+        return
+    try:
+        _log("do_maintenance launching pkexec vfio --maintenance-mode")
+        rc = subprocess.call(["pkexec", VFIO_BIN, "--maintenance-mode"])
+        _log("do_maintenance pkexec rc=%s" % rc)
+    except Exception as e:
+        notify("VFIO maintenance", "Failed to launch pkexec: %s" % e, "critical")
+        _log("do_maintenance pkexec exception=%s" % e)
+        return
+    now = maintenance_active()
+    if rc == 0 and now != on:
+        if now:
+            notify("VFIO maintenance", "Maintenance mode is ON — boot the VM and work on the SPICE console (virt-manager).")
+        else:
+            notify("VFIO maintenance", "Maintenance mode is OFF — everything restored as remembered.")
+    elif rc == 0:
+        notify("VFIO maintenance", "Ran but no VM was changed (running/unknown). Shut it off and re-run.", "critical")
+    else:
+        notify("VFIO maintenance", "Failed (rc=%s). Check: pkexec / polkit / journalctl." % rc, "critical")
+
 def show_status():
     try:
         out = subprocess.check_output([VFIO_BIN, "--live-attach-status"],
@@ -15730,6 +16054,7 @@ def main():
     menu = QtWidgets.QMenu()
     toggle_act = menu.addAction("Toggle hotplug")
     status_act = menu.addAction("Status…")
+    maint_act = menu.addAction("Maintenance mode…")
     # R45: ReBAR banner — a red-style warning menu item, visible ONLY when the
     # guest GPU is AMD + amdgpu.rebar=0 is missing from the kernel cmdline (the
     # AMD display will go black). Clicking it pops a zenity info dialog naming
@@ -15741,6 +16066,7 @@ def main():
     quit_act = menu.addAction("Quit")
     quit_act.triggered.connect(app.quit)
     status_act.triggered.connect(show_status)
+    maint_act.triggered.connect(do_maintenance)
     toggle_act.triggered.connect(do_toggle)
     # Make the icon itself clickable: left-click (Trigger) toggles the hotplug
     # (do_toggle() pops a zenity --question confirmation first, so a stray click
@@ -15801,6 +16127,7 @@ def main():
         if _rebar_bad:
             tray.setToolTip(tray.toolTip() + "\n⚠ ReBAR ON — AMD display will go black (add amdgpu.rebar=0)")
         toggle_act.setText("Toggle hotplug (currently %s)" % m.upper())
+        maint_act.setText("Maintenance mode (currently %s)" % ("ON" if maintenance_active() else "OFF"))
     tray.setContextMenu(menu)
     refresh()
     timer = QtCore.QTimer()
@@ -15841,6 +16168,30 @@ POLEOF
     say "Installed polkit policy: $LIVE_ATTACH_POLKIT (action: $LIVE_ATTACH_POLKIT_ACTION)"
   else
     note "Tray applet: /usr/share/polkit-1/actions not present; skipping polkit policy (pkexec will use generic auth)."
+  fi
+
+  # R101: second polkit action for the maintenance-mode toggle (the same
+  # pkexec-scoping pattern as the hotplug toggle above).
+  if [[ -d /usr/share/polkit-1/actions ]]; then
+    write_file_atomic "$LIVE_ATTACH_MAINT_POLKIT" 0644 "root:root" <<MAINTPOLEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD polkit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <action id="$LIVE_ATTACH_MAINT_POLKIT_ACTION">
+    <description>Enter/leave the VFIO VM maintenance mode</description>
+    <message>Authentication is required to toggle the VFIO maintenance mode (VM boots on the virtio display with the GPU away; remembers + restores the previous setup)</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/bin/vfio</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--maintenance-mode</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>
+MAINTPOLEOF
+    say "Installed polkit policy: $LIVE_ATTACH_MAINT_POLKIT (action: $LIVE_ATTACH_MAINT_POLKIT_ACTION)"
   fi
 
   # 3. Per-user autostart desktop file so the tray launches on Plasma login.
@@ -16732,6 +17083,9 @@ DETACHEOF
 # deletes the per-domain profile dirs + managed artifacts + old full backups.
 remove_live_attach() {
   local _removed=0
+  # R101: the maintenance-mode remember flags are live-attach state — sweep
+  # them with the rest (the uninstaller rule).
+  rm -f "${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic}"/maintenance-mode.* 2>/dev/null || true
   # Source the conf so profile_apply_mode/profile_recognize can read
   # GUEST_GPU_BDF / GUEST_AUDIO_BDFS_CSV (best-effort: if the conf is gone,
   # skip the per-VM restore and just delete artifacts).
@@ -32985,6 +33339,7 @@ _menu_apply_to_vm() {
     "Set up live-attach / hotswap (VM starts without GPU, then hot-attached; DYNAMIC binding only)"
     "Toggle live-attach hotplug on/off (VM boots with vs without GPU; DYNAMIC binding only)"
     "Pin vBIOS ROM to the guest GPU (UEFI/TianoCore boot screen on the physical monitor; works early OR dynamic)"
+    "Maintenance mode (boot on the virtio display, GPU away for Windows updates/driver work; remembers + restores; DYNAMIC binding only)"
     "Back to main menu"
   )
   while :; do
@@ -33041,6 +33396,12 @@ _menu_apply_to_vm() {
         fi
         ;;
       8)
+        say; note "Toggling maintenance mode..."
+        if _menu_vm_guarded "Maintenance mode" "dynamic"; then
+          maintenance_mode_toggle
+        fi
+        ;;
+      9)
         say; say "Returning to main menu."
         return 0
         ;;
@@ -36113,6 +36474,18 @@ main() {
   if [[ "$MODE" == "live-attach-status" ]]; then
     live_attach_status
     exit 0
+  fi
+
+  if [[ "$MODE" == "maintenance-mode" ]]; then
+    require_root "$@"
+    require_writable_root_or_die
+    if ! readable_file "$CONF_FILE"; then die "Missing $CONF_FILE. Run --install-dynamic-binding + --install-live-attach first."; fi
+    if ! libvirt_runtime_ok; then
+      note "WARN: libvirt is not reachable; maintenance mode needs libvirt to define VM XML."
+      if ! prompt_yn "Continue anyway?" N "Maintenance mode"; then die "Aborted by user"; fi
+    fi
+    maintenance_mode_toggle
+    exit $?
   fi
 
   if [[ "$MODE" == "install-virtio-win-guest-agent" ]]; then

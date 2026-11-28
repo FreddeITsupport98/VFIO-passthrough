@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R101 — bumped on every change; the full history is in changelog.md.
+# Revision: R102 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -829,7 +829,16 @@ SCRIPT_NAME="$(basename "$0")"
 # state-aware label + confirm + notify, its own polkit action), Modify VM ->
 # Apply to VM, and the --maintenance-mode CLI flag. Swept by remove_live_
 # attach (--reset / --install-early-binding, the uninstaller rule).
-SCRIPT_REVISION="R101"
+# R102 (the live report: "vbois on tui is not detecting if is installed or
+# not"): the vBIOS TUI entry now DETECTS and SHOWS its state. The Apply-to-VM
+# menu label is state-aware ("currently pinned / not pinned" — recomputed
+# every redraw, the R98 confirm-on-the-menu pattern), the per-VM state lines
+# now ALSO show the recognized hotplug mode via profile_recognize — so "not
+# pinned + hotplug ON" reads as the CORRECT state it is (the GPU hostdev is
+# not in the persistent XML on hotplug ON, so there is nothing to pin until
+# hotplug goes OFF) — and the wrapper states that guidance explicitly with
+# the exact switch command.
+SCRIPT_REVISION="R102"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -33274,17 +33283,42 @@ _menu_vm_guarded() {
 # monitor. Scope: cold attach (hotplug OFF) — with hotplug ON the card is
 # attached after Windows boots, so firmware screens can never appear on it
 # (the SPICE/QEMU console is the firmware view there).
+_vbios_pin_menu_word() {
+  # R102: read-only one-word pin state for the Apply-to-VM menu LABEL (the
+  # R98 confirm-on-the-menu pattern). "pinned" when EVERY guest-GPU VM's
+  # XML carries a <rom file>, "not pinned" otherwise (the common case;
+  # hotplug-ON VMs have no GPU hostdev at all, so they count as not
+  # pinned). Never fatal; empty enumerator output -> "not pinned".
+  local _dom _xml _pinned=0 _total=0
+  while IFS= read -r -d '' _dom; do
+    IFS= read -r -d '' _xml || continue
+    _total=$((_total+1))
+    if grep -q "<rom file=" <<<"$_xml" 2>/dev/null; then _pinned=$((_pinned+1)); fi
+  done < <(_list_guest_gpu_vms)
+  if (( _total > 0 && _pinned == _total )); then printf 'pinned'; else printf 'not pinned'; fi
+}
+
 _vbios_menu_pin_state() {
   # Read-only per-VM pin status for the shared enumerator's guest-GPU VMs.
-  # One line per VM: pinned (<file>) / not pinned. Never fatal.
-  local _dom _xml _rom
+  # One line per VM: pinned (<file>) / not pinned — PLUS the recognized
+  # hotplug mode (R102: profile_recognize), so "not pinned" on hotplug ON
+  # reads as the CORRECT state it is: the GPU hostdev is not in the
+  # persistent XML, so there is nothing to pin until hotplug goes OFF.
+  # Never fatal; an unrecognized mode shows an honest unknown line.
+  local _dom _xml _rom _mode_word
   while IFS= read -r -d '' _dom; do
     IFS= read -r -d '' _xml || continue
     _rom="$(grep -o "<rom file='[^']*'" <<<"$_xml" | head -1 | cut -d"'" -f2 || true)"
+    profile_recognize "$_dom" >/dev/null 2>&1 || true
+    case "${_LA_REC_MODE:-unknown}" in
+      on)  _mode_word="hotplug ON (the GPU joins after Windows boots — the pin applies to cold attach only)" ;;
+      off) _mode_word="hotplug OFF (GPU present at boot — the pin gives TianoCore on the physical monitor)" ;;
+      *)   _mode_word="mode unknown (run --install-live-attach with the VM shut off)" ;;
+    esac
     if [[ -n "$_rom" ]]; then
-      say "  $_dom: pinned ($_rom)"
+      say "  $_dom: pinned ($_rom) — $_mode_word"
     else
-      say "  $_dom: not pinned (boots romless — no firmware output on the physical monitor)"
+      say "  $_dom: not pinned (boots romless — no firmware output on the physical monitor) — $_mode_word"
     fi
   done < <(_list_guest_gpu_vms)
   return 0
@@ -33301,7 +33335,16 @@ _menu_vbios_pin() {
   note "boots, so firmware screens can never appear on it (use the SPICE/QEMU console)."
   say
   note "Current pin state (per guest-GPU VM):"
+  if readable_file "$CONF_FILE"; then
+    # shellcheck disable=SC1090
+    . "$CONF_FILE"   # profile_recognize reads GUEST_GPU_BDF / GUEST_AUDIO_BDFS_CSV
+  fi
   _vbios_menu_pin_state
+  say
+  note "NOTE: the pin attaches to the GPU hostdev in the VM's persistent XML — with hotplug ON"
+  note "there is no hostdev to pin (the GPU joins after Windows boots), so 'not pinned' is the"
+  note "only possible state there. Switch to hotplug OFF first (sudo $SCRIPT_NAME --live-attach-off,"
+  note "VM shut off) if you want the TianoCore boot screen on the physical monitor."
   local _src_dir _n_rom
   _src_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd)/VBIOS"
   _n_rom="$(find "$_src_dir" -maxdepth 1 -iname '*.rom' 2>/dev/null | wc -l | tr -d ' ')"
@@ -33329,8 +33372,13 @@ _menu_vbios_pin() {
 # engine). Loops back after each apply so the operator can apply several in one
 # root session.
 _menu_apply_to_vm() {
-  local _apply_opts _achoice
-  _apply_opts=(
+  local _apply_opts _achoice _vbios_word
+  while :; do
+    # R102: the vBIOS entry's label SHOWS the current pin state (the R98
+    # confirm-on-the-menu pattern) — recomputed every redraw so it stays
+    # live after a pin/remove in the same session.
+    _vbios_word="$(_vbios_pin_menu_word)"
+    _apply_opts=(
     "Hypervisor hide + stealth/perf tuning (SMBIOS/CPU/NIC/disk serials; works early OR dynamic)"
     "Apply ultimate-perf VM tuning (stealth-safe: disk I/O, iothreads, pinning, hugepages opt-in, virtio-net opt-in; works early OR dynamic)"
     "Set up Looking Glass (shared-memory display mirror; works early OR dynamic)"
@@ -33338,11 +33386,10 @@ _menu_apply_to_vm() {
     "Attach virtio-win guest-agent ISO (smart handoff via guest-ping; works early OR dynamic)"
     "Set up live-attach / hotswap (VM starts without GPU, then hot-attached; DYNAMIC binding only)"
     "Toggle live-attach hotplug on/off (VM boots with vs without GPU; DYNAMIC binding only)"
-    "Pin vBIOS ROM to the guest GPU (UEFI/TianoCore boot screen on the physical monitor; works early OR dynamic)"
+    "Pin vBIOS ROM to the guest GPU (currently $_vbios_word; UEFI/TianoCore boot screen on the physical monitor; works early OR dynamic)"
     "Maintenance mode (boot on the virtio display, GPU away for Windows updates/driver work; remembers + restores; DYNAMIC binding only)"
     "Back to main menu"
-  )
-  while :; do
+    )
     say
     hdr "Modify VM — Apply to VM"
     note "Pick a VM customization to APPLY. Most work in BOTH binding modes; live-attach needs dynamic."

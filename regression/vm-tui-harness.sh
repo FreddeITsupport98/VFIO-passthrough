@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vm-tui-harness.sh — the consolidated R82-R101 validation suite for the
+# vm-tui-harness.sh — the consolidated R82-R102 validation suite for the
 # built-in VM manager, the Looking Glass integration, and the debug
 # windows (relocated into the repo at R95 after /tmp wiped the scratch
 # harness TWICE in one arc; the scratch dir is now a per-run mktemp).
@@ -53,6 +53,8 @@
 #      per-VM state helper, incl. a functional stub-enumerator unit).
 #   26. (R101) the VM maintenance mode (smart toggle + remember/restore +
 #      tray/menu/CLI wiring, incl. a functional video-restore patcher unit).
+#   27. (R102) the vBIOS TUI entry DETECTS + SHOWS its state (state-aware
+#      menu label + per-VM hotplug mode; functional word-helper unit).
 # Scratch: a per-run mktemp dir (cleaned on exit); zero host side effects.
 set -uo pipefail
 
@@ -820,7 +822,7 @@ ck_grep "24j the verbose run shows the heal event line itself" "restarting-libvi
 # current per-VM state + the VBIOS/ candidate count + the TechPowerUp
 # guidance, then the proven install_vbios_romfile), and Revert gained
 # "Remove the vBIOS ROM pin" (remove_vbios_romfile under the shared guard).
-ck_grep "25a the apply entry exists (UEFI/TianoCore boot-screen wording)" 'Pin vBIOS ROM to the guest GPU (UEFI/TianoCore boot screen on the physical monitor; works early OR dynamic)' "$REPO/vfio.sh"
+ck_grep "25a the apply entry exists (R102 lockstep: state-aware label)" 'Pin vBIOS ROM to the guest GPU (currently $_vbios_word; UEFI/TianoCore boot screen on the physical monitor; works early OR dynamic)' "$REPO/vfio.sh"
 ck_grep "25b the pin wrapper is defined" '_menu_vbios_pin()' "$REPO/vfio.sh"
 ck_grep "25c the per-VM state helper is defined" '_vbios_menu_pin_state()' "$REPO/vfio.sh"
 ck_grep "25d the state line names the romless consequence" 'not pinned (boots romless — no firmware output on the physical monitor)' "$REPO/vfio.sh"
@@ -835,6 +837,7 @@ sed -n '/^_vbios_menu_pin_state()/,/^}/p' "$REPO/vfio.sh" > "$H/vbiosfn.sh"
 cat > "$H/out/vbios-run.sh" <<VEOF
 #!/usr/bin/env bash
 say() { printf 'say: %s\n' "\$1"; }
+profile_recognize() { _LA_REC_MODE=on; return 0; }
 _list_guest_gpu_vms() {
   printf '%s\0%s\0' 'GAMING' "<domain><devices><hostdev><rom file='/VBIOS/fake.rom'/></hostdev></devices></domain>"
   printf '%s\0%s\0' 'LABVM' '<domain><devices><hostdev/></devices></domain>'
@@ -845,6 +848,45 @@ VEOF
 bash "$H/out/vbios-run.sh" "$H/vbiosfn.sh" > "$H/out/vbios-state.out" 2>&1 || true
 ck_grep "25i the state helper reports a pinned VM with its rom file" "GAMING: pinned (/VBIOS/fake.rom)" "$H/out/vbios-state.out"
 ck_grep "25j the state helper reports a romless VM honestly" "LABVM: not pinned" "$H/out/vbios-state.out"
+
+# 27 (R102): the vBIOS TUI entry DETECTS + SHOWS its state — the Apply-to-VM
+# menu label is state-aware (currently pinned / not pinned, recomputed every
+# redraw) and the per-VM state lines carry the recognized hotplug mode so
+# "not pinned + hotplug ON" reads as the correct state it is.
+ck_grep "27a the menu label is state-aware (R98 pattern)" 'Pin vBIOS ROM to the guest GPU (currently $_vbios_word' "$REPO/vfio.sh"
+ck_grep "27b the word helper is defined" '_vbios_pin_menu_word()' "$REPO/vfio.sh"
+ck_grep "27c pinned only when EVERY guest-GPU VM is pinned" '_pinned == _total' "$REPO/vfio.sh"
+ck_grep "27d the state lines show the hotplug-on mode" 'hotplug ON (the GPU joins after Windows boots' "$REPO/vfio.sh"
+ck_grep "27e the state lines show the hotplug-off mode" 'hotplug OFF (GPU present at boot — the pin gives TianoCore' "$REPO/vfio.sh"
+ck_grep "27f the wrapper states the hotplug-on guidance explicitly" 'there is no hostdev to pin' "$REPO/vfio.sh"
+ck_grep "27g the state line carries the detected hotplug mode (stub unit)" "hotplug ON (the GPU joins after Windows boots" "$H/out/vbios-state.out"
+sed -n '/^_vbios_pin_menu_word()/,/^}/p' "$REPO/vfio.sh" > "$H/vbiosword.sh"
+cat > "$H/out/vbiosword-run.sh" <<VWEOF
+#!/usr/bin/env bash
+# NOTE: the XMLs are captured into NAMED vars first — a function called with
+# no arguments has its OWN (empty) positional parameters, so \$2/\$3 inside
+# the stub would NOT see the runner script's args (the first draft of this
+# stub made exactly that mistake and 27i failed).
+_X1="\$2"; _X2="\$3"
+_list_guest_gpu_vms() {
+  printf '%s\0%s\0' 'GAMING' "\$_X1"
+  printf '%s\0%s\0' 'LABVM' "\$_X2"
+}
+source "\$1"
+_vbios_pin_menu_word
+VWEOF
+bash "$H/out/vbiosword-run.sh" "$H/vbiosword.sh" "<domain><devices><hostdev><rom file='/x.rom'/></hostdev></devices></domain>" '<domain><devices><hostdev/></devices></domain>' > "$H/out/vbiosword-mixed.out" 2>&1 || true
+if [[ "$(cat "$H/out/vbiosword-mixed.out" 2>/dev/null || true)" == "not pinned" ]]; then
+  printf 'PASS: 27h the word is not pinned when any VM is unpinned\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 27h mixed state gave %s\n' "$(cat "$H/out/vbiosword-mixed.out" 2>/dev/null || true)" >&2; FAIL=$((FAIL+1)); FAILED+=("27h word mixed state")
+fi
+bash "$H/out/vbiosword-run.sh" "$H/vbiosword.sh" "<domain><devices><hostdev><rom file='/x.rom'/></hostdev></devices></domain>" "<domain><devices><hostdev><rom file='/y.rom'/></hostdev></devices></domain>" > "$H/out/vbiosword-all.out" 2>&1 || true
+if [[ "$(cat "$H/out/vbiosword-all.out" 2>/dev/null || true)" == "pinned" ]]; then
+  printf 'PASS: 27i the word is pinned when every VM is pinned\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 27i all-pinned state gave %s\n' "$(cat "$H/out/vbiosword-all.out" 2>/dev/null || true)" >&2; FAIL=$((FAIL+1)); FAILED+=("27i word all pinned")
+fi
 
 # 26 (R101): the VM MAINTENANCE MODE — the safe-service mode wired everywhere
 # the hotplug toggle lives. ON: GPU away (hotplug fragments) + <video> ->

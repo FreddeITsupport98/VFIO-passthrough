@@ -277,8 +277,25 @@ assert_contains_file \
   "$VFIO_SCRIPT"
 # --- R100: the vBIOS ROM pin in the Modify-VM TUI (apply + revert) ---
 assert_contains_file \
-  "R100 the Apply-to-VM menu offers the vBIOS ROM pin" \
-  'Pin vBIOS ROM to the guest GPU (UEFI/TianoCore boot screen on the physical monitor; works early OR dynamic)' \
+  "R100 the Apply-to-VM menu offers the vBIOS ROM pin (R102 lockstep: state-aware label)" \
+  'Pin vBIOS ROM to the guest GPU (currently $_vbios_word; UEFI/TianoCore boot screen on the physical monitor; works early OR dynamic)' \
+  "$VFIO_SCRIPT"
+# --- R102: the vBIOS TUI entry detects + shows its state ---
+assert_contains_file \
+  "R102 the state-aware menu-label word helper is defined" \
+  '_vbios_pin_menu_word()' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R102 the state lines show the hotplug-on mode" \
+  'hotplug ON (the GPU joins after Windows boots' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R102 the state lines show the hotplug-off mode" \
+  'hotplug OFF (GPU present at boot — the pin gives TianoCore' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R102 the wrapper states the hotplug-on guidance explicitly" \
+  'there is no hostdev to pin' \
   "$VFIO_SCRIPT"
 assert_contains_file \
   "R100 the pin wrapper is defined" \

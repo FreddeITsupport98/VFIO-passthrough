@@ -1923,6 +1923,39 @@ assert_contains_text \
   "R94 the final step names the USB-audio sound setting" \
   'Looking Glass USB Audio' \
   "$_lg_fn_r94"
+# --- R104: the LG game-audio path = the ICH9 HDA card (the dropout fix) ---
+assert_contains_file \
+  "R104 the HDA-audio patcher is defined" \
+  '_lg_ensure_hda_audio_to_vm()' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R104 the patcher ensures the ICH9 sound card" \
+  "ET.SubElement(devices, 'sound', {'model': 'ich9'})" \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R104 the patcher ensures the spice audio backend" \
+  "ET.SubElement(devices, 'audio', {'id': '1', 'type': 'spice'})" \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R104 install_looking_glass calls the patcher per VM" \
+  '_lg_ensure_hda_audio_to_vm "$_tmp"' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R104 _lg_apply_to_vm calls the patcher too (the live-attach path)" \
+  '_lg_ensure_hda_audio_to_vm "$_file"' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R104 the setup lists the game-audio path in its description" \
+  'GAME-AUDIO path: the emulated High Definition Audio card' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R104 the FINAL STEP gives the two Windows audio steps" \
+  "set 'High Definition Audio' (the ICH9 card) as the DEFAULT device" \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R104 the FINAL STEP names the exclusive-mode fix" \
+  "UNTICK both 'Allow applications to take exclusive" \
+  "$VFIO_SCRIPT"
 
 _vm_summary_fn="$(sed -n '/^_menu_vm_status_summary()/,/^}/p' "$VFIO_SCRIPT")"
 if [[ -n "$_vm_summary_fn" ]]; then

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R103 — bumped on every change; the full history is in changelog.md.
+# Revision: R104 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -867,7 +867,22 @@ SCRIPT_NAME="$(basename "$0")"
 # (4) Kernel no-reset quirk: DOCUMENTED ONLY (help + README) — never
 # automated (custom kernel + Secure Boot signing; known result: no GOP
 # screen until Windows login and the root cause unsolved).
-SCRIPT_REVISION="R103"
+# R104 (the live report: "Changed the VM sound device in virt-manager from
+# USB to HDA (ICH9)... set the new High Definition Audio device as default
+# and disabled both Exclusive Mode checkboxes... This stopped the SPICE
+# audio dropouts during games" — make the LG SETUP target this specific
+# configuration): the Looking Glass game-audio path is now the emulated
+# INTEL HDA card, not the client's USB-audio device. The new idempotent
+# _lg_ensure_hda_audio_to_vm (both apply paths: install_looking_glass +
+# _lg_apply_to_vm) ensures <sound model='ich9'/> + the sibling <audio
+# id='1' type='spice'/> backend (exactly the live working shape on this
+# host) and flips any other sound model to ich9; the setup's description
+# + FINAL STEP now give the two verified Windows-side steps (set 'High
+# Definition Audio' as the DEFAULT device; untick BOTH exclusive-mode
+# boxes under Advanced) that ended the in-game dropouts. The R94 SPICE USB
+# redirector ensure is kept (harmless, generally useful for USB redirection
+# — the USB-audio device remains as a non-default fallback).
+SCRIPT_REVISION="R104"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -22379,6 +22394,47 @@ sys.exit(0)
 PYEOF
 }
 
+# R104: ensure the VM has the GAME-AUDIO path — the emulated Intel HDA card
+# (<sound model='ich9'/>) plus its SPICE audio backend (<audio id='1'
+# type='spice'/>) — exactly the live working shape on this host (verified:
+# switching the Windows default device from the client's USB-audio device to
+# this High Definition Audio card, with BOTH exclusive-mode boxes unticked,
+# ended the in-game SPICE audio dropouts). Flips any other sound model
+# (e.g. the old 'usb') to ich9. Idempotent: exit 3 when already exactly in
+# the target state, exit 0 when changed. $1 = path to a temp file holding
+# the VM dumpxml.
+_lg_ensure_hda_audio_to_vm() {
+  local _xml_file="$1"
+  python3 - "$_xml_file" <<'PYHAEOF'
+import sys, xml.etree.ElementTree as ET
+path = sys.argv[1]
+tree = ET.parse(path); root = tree.getroot()
+devices = root.find('devices')
+if devices is None:
+    sys.exit(1)
+changed = False
+sound = devices.find('sound')
+if sound is None:
+    ET.SubElement(devices, 'sound', {'model': 'ich9'})
+    changed = True
+elif sound.get('model') != 'ich9':
+    sound.set('model', 'ich9')
+    changed = True
+audio = devices.find('audio')
+if audio is None:
+    ET.SubElement(devices, 'audio', {'id': '1', 'type': 'spice'})
+    changed = True
+elif audio.get('type') != 'spice' or audio.get('id') != '1':
+    audio.set('id', '1')
+    audio.set('type', 'spice')
+    changed = True
+if not changed:
+    sys.exit(3)
+tree.write(path)
+sys.exit(0)
+PYHAEOF
+}
+
 # Generate/merge ~/.looking-glass-client.ini for $SUDO_USER: shmFile + spice
 # enable/audio + wayland fractionalScale (when the session is Wayland).
 _lg_generate_user_config() {
@@ -22468,6 +22524,15 @@ _lg_apply_to_vm() {
   if (( _ur != 0 && _ur != 3 )); then
     note "WARN: USB-redirector patch failed (python exit $_ur) for $_file; continuing."
   fi
+  # R104: also ensure the Intel HDA card + spice audio backend (the
+  # GAME-AUDIO path — the client-USB-audio device had in-game dropouts on
+  # this host; the emulated High Definition Audio card streaming through
+  # SPICE, with exclusive mode off in Windows, is dropout-free). Idempotent.
+  local _ha=0
+  _lg_ensure_hda_audio_to_vm "$_file" || _ha=$?
+  if (( _ha != 0 && _ha != 3 )); then
+    note "WARN: HDA-audio patch failed (python exit $_ha) for $_file; continuing."
+  fi
   return 0
 }
 
@@ -22496,6 +22561,8 @@ _install_looking_glass_defaults() {
   # R94: without the Windows-side host application the display stays black —
   # say it here too (this is the hotplug auto-LG path).
   note "Then install the Looking Glass HOST app inside Windows (looking-glass-host-setup.exe) — without it the display stays black."
+  # R104: the hotplug auto-LG path gets the game-audio hint too.
+  note "Game audio: in Windows set 'High Definition Audio' (the ICH9 card) as the DEFAULT device + untick BOTH exclusive-mode boxes (Advanced) — the verified dropout fix."
 }
 
 # Install Looking Glass host-side setup for each shut-off guest-GPU VM.
@@ -22521,6 +22588,7 @@ install_looking_glass() {
   note "  - <video> model: DEFAULT 'none' for cold-attach (GPU present at boot = the only display via LG; no competing virtual card). Kept as a boot display (virtio-gpu) ONLY for live-attach mode=on (GPU absent at boot — video=none would leave Windows headless and the hot-attached GPU's display would silently fail -> black screen)"
   note "  - spice <graphics> set to the Looking Glass input block (<listen type='address'/> port=-1, image compression=off — local 127.0.0.1 port for LG's PureSpice input)"
   note "  - a <redirdev bus='usb' type='spicevmc'/> SPICE USB redirector per VM, idempotently (R94 — the B7 USB-audio path: the client's spice:usbAudio creates a virtual USB sound device in the guest through an unused redirector; Windows then shows 'Looking Glass USB Audio' speakers)"
+  note "  - an Intel HDA (ICH9) <sound> + <audio type='spice'/> backend per VM, idempotently (R104 — the GAME-AUDIO path: the emulated High Definition Audio card streams through SPICE; on this host it ended the in-game SPICE audio dropouts the client-USB-audio path had)"
   note "  - ~/.looking-glass-client.ini for $SUDO_USER (shmFile + spice + wayland)"
   note "  - optional ReBAR 64-bit MMIO on the VM (helps the GPU map large BARs)"
   note "vBIOS is NOT touched here (use --vbios / the wizard for vBIOS injection)."
@@ -22661,6 +22729,17 @@ install_looking_glass() {
     else
       note "WARN: USB-redirector patching failed for '$_dom' (python exit $_ur_status); continuing."
     fi
+    # R104: ensure the Intel HDA card + spice audio backend (the GAME-AUDIO
+    # path). Idempotent: exit 3 = already configured.
+    local _ha_status=0
+    _lg_ensure_hda_audio_to_vm "$_tmp" || _ha_status=$?
+    if (( _ha_status == 0 )); then
+      say "  ✔ Ensured the Intel HDA (ICH9) sound card + spice audio backend on '$_dom' (game-audio path)."
+    elif (( _ha_status == 3 )); then
+      say "  VM '$_dom' already has the ICH9 sound card + spice audio backend; keeping them (idempotent)."
+    else
+      note "WARN: HDA-audio patching failed for '$_dom' (python exit $_ha_status); continuing."
+    fi
     if ! virt-xml-validate "$_tmp" 2>/dev/null; then
       note "WARN: virt-xml-validate failed for '$_dom'; skipping redefine."
       rm -f "$_tmp"
@@ -22705,8 +22784,11 @@ install_looking_glass() {
     note "  https://looking-glass.io/ and run it in the VM; it installs the host service +"
     note "  the IVSHMEM driver, and from then on the shared memory initializes at every boot"
     note "  and the client connects automatically."
-    note "  USB audio: pick the 'Looking Glass USB Audio' speakers in Windows Sound settings"
-    note "  (the SPICE USB redirector this setup added enables them)."
+    note "  GAME AUDIO (R104, two steps inside Windows — verified live to end the in-game dropouts):"
+    note "    1. Sound settings: set 'High Definition Audio' (the ICH9 card) as the DEFAULT device"
+    note "    2. Its Properties -> Advanced: UNTICK both 'Allow applications to take exclusive"
+    note "       control of this device' boxes"
+    note "    (the older 'Looking Glass USB Audio' device stays as a non-default fallback)"
     note "  Seamless auto-start on every VM boot: sudo $SCRIPT_NAME --install-lg-autostart."
   fi
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vm-tui-harness.sh — the consolidated R82-R103 validation suite for the
+# vm-tui-harness.sh — the consolidated R82-R104 validation suite for the
 # built-in VM manager, the Looking Glass integration, and the debug
 # windows (relocated into the repo at R95 after /tmp wiped the scratch
 # harness TWICE in one arc; the scratch dir is now a per-run mktemp).
@@ -57,6 +57,8 @@
 #      menu label + per-VM hotplug mode; functional word-helper unit).
 #   28. (R103) the S3 reset cycle + capability-relative setpci + graceful
 #      vm-stop (statics + a functional sandbox drive of the S3 worker).
+#   29. (R104) the LG game-audio path = the ICH9 HDA card (patcher statics
+#      + a functional add/idempotent/flip unit).
 # Scratch: a per-run mktemp dir (cleaned on exit); zero host side effects.
 set -uo pipefail
 
@@ -1006,10 +1008,60 @@ _n_s3="$(grep -c "rtcwake-args" "$H/out/s3-calls" 2>/dev/null || echo 0)"
 R82_H="$H" VFIO_DYNAMIC_DIR="$H/out/s3state" PATH="$H/s3bin:/usr/bin:/bin" \
   bash "$H/s3worker.sh" manual >/dev/null 2>&1 || true
 _n_s3b="$(grep -c "rtcwake-args" "$H/out/s3-calls" 2>/dev/null || echo 0)"
-if [[ "$_n_s3" == "_n_s3b" || "$_n_s3" == "$_n_s3b" ]]; then
+if [[ "$_n_s3" == "$_n_s3b" ]]; then
   printf 'PASS: 28t the 600s cooldown blocks a second cycle\n'; PASS=$((PASS+1))
 else
   printf 'FAIL: 28t the second run cycled again (%s -> %s)\n' "$_n_s3" "$_n_s3b" >&2; FAIL=$((FAIL+1)); FAILED+=("28t s3 cooldown")
+fi
+
+# 29 (R104): the LG game-audio path is now the emulated ICH9 HDA card — the
+# live fix (default-device switch + both exclusive-mode boxes off in Windows)
+# ended the in-game SPICE audio dropouts the client-USB-audio device had.
+ck_grep "29a the HDA patcher is defined" '_lg_ensure_hda_audio_to_vm()' "$REPO/vfio.sh"
+ck_grep "29b the patcher ensures the ICH9 sound card" "ET.SubElement(devices, 'sound', {'model': 'ich9'})" "$REPO/vfio.sh"
+ck_grep "29c the patcher ensures the spice audio backend" "ET.SubElement(devices, 'audio', {'id': '1', 'type': 'spice'})" "$REPO/vfio.sh"
+ck_grep "29d install_looking_glass calls the patcher per VM" '_lg_ensure_hda_audio_to_vm "$_tmp"' "$REPO/vfio.sh"
+ck_grep "29e _lg_apply_to_vm calls the patcher too (the live-attach path)" '_lg_ensure_hda_audio_to_vm "$_file"' "$REPO/vfio.sh"
+ck_grep "29f the setup lists the game-audio path in its description" 'GAME-AUDIO path: the emulated High Definition Audio card' "$REPO/vfio.sh"
+ck_grep "29g the FINAL STEP gives the two Windows steps" "set 'High Definition Audio' (the ICH9 card) as the DEFAULT device" "$REPO/vfio.sh"
+ck_grep "29h the FINAL STEP names the exclusive-mode fix" "UNTICK both 'Allow applications to take exclusive" "$REPO/vfio.sh"
+# 29i-29k functional: the patcher VERBATIM against fake VM XML — a VM
+# without sound gains the ICH9 card + spice audio backend; the identical
+# re-run exits 3; a foreign sound model (the old usb) flips to ich9.
+sed -n '/^_lg_ensure_hda_audio_to_vm()/,/^}/p' "$REPO/vfio.sh" > "$H/hdafn.sh"
+cat > "$H/out/vm-audio1.xml" <<'XAEOF'
+<domain type='kvm'>
+  <name>testvm</name>
+  <devices>
+    <graphics type='spice'/>
+  </devices>
+</domain>
+XAEOF
+_rc=0; bash -c "source '$H/hdafn.sh'; _lg_ensure_hda_audio_to_vm '$H/out/vm-audio1.xml'" || _rc=$?
+if [[ "$_rc" == "0" ]] && grep -qF '<sound model="ich9" />' "$H/out/vm-audio1.xml" && grep -qF '<audio id="1" type="spice" />' "$H/out/vm-audio1.xml"; then
+  printf 'PASS: 29i the patcher adds the ICH9 card + spice audio backend\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 29i add rc=%s, xml: %s\n' "$_rc" "$(grep -oE '<(sound|audio)[^>]*>' "$H/out/vm-audio1.xml" 2>/dev/null | tr '\n' ' ')" >&2; FAIL=$((FAIL+1)); FAILED+=("29i hda add")
+fi
+_rc=0; bash -c "source '$H/hdafn.sh'; _lg_ensure_hda_audio_to_vm '$H/out/vm-audio1.xml'" || _rc=$?
+if [[ "$_rc" == "3" ]]; then
+  printf 'PASS: 29j the patcher is idempotent (rc 3 when already exact)\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 29j idempotent re-run rc=%s (wanted 3)\n' "$_rc" >&2; FAIL=$((FAIL+1)); FAILED+=("29j hda idempotent")
+fi
+cat > "$H/out/vm-audio2.xml" <<'XAEOF'
+<domain type='kvm'>
+  <name>testvm</name>
+  <devices>
+    <sound model='usb'/>
+  </devices>
+</domain>
+XAEOF
+_rc=0; bash -c "source '$H/hdafn.sh'; _lg_ensure_hda_audio_to_vm '$H/out/vm-audio2.xml'" || _rc=$?
+if [[ "$_rc" == "0" ]] && grep -qF '<sound model="ich9"' "$H/out/vm-audio2.xml" && ! grep -qF "model='usb'" "$H/out/vm-audio2.xml" && ! grep -qF 'model="usb"' "$H/out/vm-audio2.xml"; then
+  printf 'PASS: 29k a foreign sound model flips to ich9 (the old usb path)\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 29k flip rc=%s, xml: %s\n' "$_rc" "$(grep -oE '<sound[^>]*>' "$H/out/vm-audio2.xml" 2>/dev/null || echo none)" >&2; FAIL=$((FAIL+1)); FAILED+=("29k hda flip")
 fi
 
 echo

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R104 — bumped on every change; the full history is in changelog.md.
+# Revision: R105 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -882,7 +882,23 @@ SCRIPT_NAME="$(basename "$0")"
 # boxes under Advanced) that ended the in-game dropouts. The R94 SPICE USB
 # redirector ensure is kept (harmless, generally useful for USB redirection
 # — the USB-audio device remains as a non-default fallback).
-SCRIPT_REVISION="R104"
+# R105 (the live report: "when i run --install-dynaic or other flags... it
+# sets 64... i want that to be respected [when the] user ran looking glass
+# setup via vm apply mode via vfio"): every Looking Glass AUTO path now
+# RESPECTS the user's shmem-size choice instead of stomping it back to the
+# 64MB default. The explicit size-menu pick in install_looking_glass is
+# PERSISTED (VFIO_LG_SHMEM_SIZE in the conf); the new _lg_effective_shmem_
+# size resolves: persisted pick > the size already on the guest-GPU VM's
+# <shmem> (via _lg_vm_shmem_info, the R48g single source of truth) > 64.
+# All three former stomp sites fixed: install_live_attach's per-VM apply
+# (_lg_apply_to_vm with an explicit 64) and both _install_looking_glass_
+# defaults calls (the success + already-active paths) — none pass a size
+# anymore; _lg_apply_to_vm and _install_looking_glass_defaults resolve the
+# effective size when their size arg is empty. The size menu also SHOWS the
+# current effective size before the pick. (The live case: a 512MB 4K pick
+# was being reset to 64 by --install-dynamic-binding re-runs; the tmpfiles.d
+# entry carries NO size, so the install paths were the only stomp source.)
+SCRIPT_REVISION="R105"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -7193,6 +7209,7 @@ _sync_conf_defaults() {
     [VFIO_LIVE_ATTACH_KEEP_GUEST_ADDR]="1"
     [VFIO_LIVE_ATTACH_BOOT_DISPLAY]="none"
     [VFIO_DYNAMIC_S3_RESET]="0"
+    [VFIO_LG_SHMEM_SIZE]=""
   )
   # VFIO_DYNAMIC_PCI_RESET is card-specific (not a fixed 0/1): default 1 for
   # RX 9070 / RDNA4 (Navi 48, device 7550) where the pre-bind FLR is needed to
@@ -7721,6 +7738,15 @@ VFIO_LIVE_ATTACH_BOOT_DISPLAY="none"
 # NOT cut slot power), rtcwake + systemd-run present. THE WHOLE HOST SLEEPS
 # ~10s per cycle — that is the point, and the reason it is opt-in.
 VFIO_DYNAMIC_S3_RESET="0"
+# R105: Looking Glass shared-memory size in MB (read by every AUTO path:
+# dynamic-binding install, hotplug auto-LG, _lg_apply_to_vm). EMPTY = AUTO:
+# use the size already configured on the guest-GPU VM's <shmem> (or 64MB on
+# a fresh install). Set automatically to your explicit size-menu pick by
+# --install-looking-glass — that choice is then respected by every later
+# run instead of being stomped back to the 64MB default (the live report:
+# a 4K-sized 512MB shmem got reset to 64 by a --install-dynamic-binding
+# re-run). Edit here to override manually.
+VFIO_LG_SHMEM_SIZE=""
 EOF
 }
 
@@ -16966,7 +16992,9 @@ GAPYEOF
       _rgb_val="$(printf '%s,%s' "$_rgb_gpu" "$_rgb_audio" | sed -E 's/^,//; s/,$//')"
       export VFIO_LA_RESERVED_GUEST_BUSES="$_rgb_val"
     fi
-    _lg_apply_to_vm "$_tmp_vm" "$LG_DEFAULT_SIZE" 2>/dev/null || true
+    # R105: no explicit size — the effective size is resolved inside (the
+    # user's shmem-size choice is respected, never stomped to 64MB).
+    _lg_apply_to_vm "$_tmp_vm" 2>/dev/null || true
     if [[ -n "$_rgb_save" ]]; then
       export VFIO_LA_RESERVED_GUEST_BUSES="$_rgb_save"
     else
@@ -17056,8 +17084,10 @@ GAPYEOF
       install_live_attach_helper
       install_libvirt_hook
       install_bind_script
-      # R42: refresh the Looking Glass host-side defaults on a re-run too (idempotent).
-      _install_looking_glass_defaults "$LG_DEFAULT_SIZE"
+      # R42: refresh the Looking Glass host-side defaults on a re-run too
+      # (idempotent). R105: no explicit size — the effective size is resolved
+      # inside (the user's shmem-size choice is respected).
+      _install_looking_glass_defaults
       say "Regenerated $BIND_SCRIPT (bind logic for the live-attach helper)"
       return 0
     fi
@@ -17100,8 +17130,10 @@ GAPYEOF
   # R42: auto-install the Looking Glass HOST-side (shared memory + client config)
   # so opting into hotplug gets LG too — persistent (tmpfiles.d recreates the
   # /dev/shm node at boot; the live VM XML carries the shmem, preserved through
-  # toggles by the device-diff safety invariant).
-  _install_looking_glass_defaults "$LG_DEFAULT_SIZE"
+  # toggles by the device-diff safety invariant). R105: no explicit size — the
+  # effective size is resolved inside (the user's shmem-size choice is
+  # respected, never stomped back to 64MB).
+  _install_looking_glass_defaults
 
   say
   if (( ENABLE_COLOR )); then
@@ -20569,7 +20601,10 @@ _lg_write_tmpfiles() {
 # Recreate + resize the /dev/shm/looking-glass node to ${1}MB and fix perms +
 # SELinux context. Best-effort. (Port of resize_shared_memory.)
 _lg_resize_shmem() {
-  local size="${1:-$LG_DEFAULT_SIZE}"
+  # R105: bare call -> the effective size (the user's choice respected);
+  # every real caller passes an explicit size anyway.
+  local size="${1:-}"
+  [[ -n "$size" ]] || size="$(_lg_effective_shmem_size)"
   local qemu_user="qemu" qemu_group="qemu"
   if ! id -u "$qemu_user" >/dev/null 2>&1; then qemu_user="root"; fi
   if ! getent group "$qemu_group" >/dev/null 2>&1; then qemu_group="root"; fi
@@ -20745,6 +20780,34 @@ _lg_vm_shmem_info() {
   [[ -n "$_sz" ]] || _sz='?'
   [[ -n "$_unit" ]] || _unit='M'
   printf '1\t%s\t%s' "$_sz" "$_unit"
+}
+
+# R105: the shmem size every AUTO path must use — the user's choice is
+# RESPECTED, never stomped back to the 64MB default. Resolution order:
+#   1. VFIO_LG_SHMEM_SIZE in the conf — the persisted explicit size-menu
+#      pick (written by install_looking_glass).
+#   2. The looking-glass shmem size already configured on the first
+#      guest-GPU VM's XML (a size set by hand or by an older run), detected
+#      via the R48g single source of truth.
+#   3. LG_DEFAULT_SIZE (64) — fresh installs only.
+# Prints the size in MB. Read-only; never fails (falls back to the default).
+_lg_effective_shmem_size() {
+  local _conf_sz _dom _xml _sz
+  _conf_sz="$(awk -F= '/^VFIO_LG_SHMEM_SIZE=/{v=$2; gsub(/"/,"",v); gsub(/^[[:space:]]+|[[:space:]]+$/,"",v); print v; exit}' "$CONF_FILE" 2>/dev/null || true)"
+  if [[ -n "$_conf_sz" && "$_conf_sz" =~ ^[0-9]+$ ]] && (( 10#$_conf_sz >= 16 )); then
+    printf '%s' "$_conf_sz"
+    return 0
+  fi
+  while IFS= read -r -d '' _dom; do
+    IFS= read -r -d '' _xml || continue
+    _sz="$(_lg_vm_shmem_info "$_xml" 2>/dev/null | cut -f2)"
+    if [[ "$_sz" =~ ^[0-9]+$ ]] && (( 10#$_sz >= 16 )); then
+      printf '%s' "$_sz"
+      return 0
+    fi
+    break   # only the first guest-GPU VM's size is authoritative
+  done < <(_list_guest_gpu_vms 2>/dev/null)
+  printf '%s' "$LG_DEFAULT_SIZE"
 }
 
 # Enable ReBAR 64-bit MMIO (64GB aperture) on a VM via qemu:commandline fw_cfg.
@@ -22490,10 +22553,16 @@ _lg_client_install_hints() {
 # screen was ReBAR (amdgpu auto-resized BAR0 to 16GB), now fixed via
 # amdgpu.rebar=0. Opt into the virtio boot display with
 # VFIO_LIVE_ATTACH_BOOT_DISPLAY=virtio only if headless boot fails (rare).
-# $1 = path to a VM XML file, $2 = shmem size MB (default LG_DEFAULT_SIZE).
+# $1 = path to a VM XML file, $2 = shmem size MB (optional; empty = the R105
+# effective size — the user's persisted/detected choice).
 _lg_apply_to_vm() {
-  local _file="$1" _size="${2:-$LG_DEFAULT_SIZE}"
+  local _file="$1" _size="${2:-}"
   [[ -s "$_file" ]] || return 0
+  # R105: no explicit size -> the EFFECTIVE size (the user's persisted menu
+  # pick, else the size already on the VM's shmem, else 64) — a blind
+  # $LG_DEFAULT_SIZE here stomped a deliberate 4K-sized shmem (the live
+  # report: a 512MB pick reset to 64 by a --install-dynamic-binding re-run).
+  [[ -n "$_size" ]] || _size="$(_lg_effective_shmem_size)"
   local _sh=0 _vd=0
   _lg_attach_shmem_to_vm "$_file" "$_size" || _sh=$?
   # exit 3 = shmem already attached at this size; 0 = attached; other = warn.
@@ -22536,14 +22605,18 @@ _lg_apply_to_vm() {
   return 0
 }
 
-# R42: Install the Looking Glass HOST-side defaults (no prompts, 64MB) so the
-# hotplug opt-in auto-installs LG alongside the tray toggle. Writes the tmpfiles.d
-# entry + resizes /dev/shm/looking-glass + AppArmor/SELinux perms + the user
-# ~/.looking-glass-client.ini + prints the client-binary install hints. All
-# idempotent. Persistent: tmpfiles.d recreates the /dev/shm node at every boot.
-# $1 = shmem size MB (default LG_DEFAULT_SIZE).
+# R42: Install the Looking Glass HOST-side defaults (no prompts; the R105
+# EFFECTIVE size — the user's shmem-size choice is respected, never stomped
+# back to 64MB) so the hotplug opt-in auto-installs LG alongside the tray
+# toggle. Writes the tmpfiles.d entry + resizes /dev/shm/looking-glass +
+# AppArmor/SELinux perms + the user ~/.looking-glass-client.ini + prints the
+# client-binary install hints. All idempotent. Persistent: tmpfiles.d
+# recreates the /dev/shm node at every boot (the entry carries NO size —
+# only the install paths ever size the node).
+# $1 = shmem size MB (optional; empty = resolve via _lg_effective_shmem_size).
 _install_looking_glass_defaults() {
-  local _size="${1:-$LG_DEFAULT_SIZE}"
+  local _size="${1:-}"
+  [[ -n "$_size" ]] || _size="$(_lg_effective_shmem_size)"
   say
   note "Auto-installing Looking Glass host-side (shared memory + client config) so the hotplug"
   note "workflow mirrors the passed-through GPU to the host with low latency..."
@@ -22625,6 +22698,13 @@ install_looking_glass() {
   say
 
   # Shmem size menu (64/128/256/512 MB by target resolution).
+  # R105: SHOW the current effective size first (your earlier choice is
+  # respected — a re-pick below replaces it), and PERSIST the explicit pick
+  # so every later AUTO path (dynamic-binding install, hotplug auto-LG)
+  # uses it instead of stomping back to the 64MB default.
+  local _cur_sz
+  _cur_sz="$(_lg_effective_shmem_size)"
+  note "Current shared-memory size in effect: ${_cur_sz}MB (respected by every install path; picking below replaces it)."
   local -a size_opts=("64 MB  — Full HD / 1080p" "128 MB — 1440p / QHD" "256 MB — 4K / UHD" "512 MB — Ultrawide 4K / High Refresh")
   local size_idx size
   size_idx="$(select_from_list "Pick the shared-memory size for your target resolution" "Looking Glass shmem size" "${size_opts[@]}")"
@@ -22632,6 +22712,13 @@ install_looking_glass() {
     0) size=64;; 1) size=128;; 2) size=256;; 3) size=512;; *) size="$LG_DEFAULT_SIZE";;
   esac
   say "  Shared-memory size: ${size}MB"
+  # R105: persist the explicit pick (VFIO_LG_SHMEM_SIZE) so re-running
+  # --install-dynamic-binding / --install-live-attach / any auto path keeps
+  # it. DRY_RUN safe.
+  if (( ! DRY_RUN )); then
+    rewrite_conf_key "VFIO_LG_SHMEM_SIZE" "$size" 2>/dev/null || true
+    say "  Saved as your default (VFIO_LG_SHMEM_SIZE=$size in $CONF_FILE) — every later install respects it."
+  fi
 
   # Optional ReBAR sub-prompt (default N). Only offered for NVIDIA (10de) /
   # Intel (8086) guest GPUs: on AMD (1002) a resized BAR0 breaks the Windows

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vm-tui-harness.sh — the consolidated R82-R104 validation suite for the
+# vm-tui-harness.sh — the consolidated R82-R105 validation suite for the
 # built-in VM manager, the Looking Glass integration, and the debug
 # windows (relocated into the repo at R95 after /tmp wiped the scratch
 # harness TWICE in one arc; the scratch dir is now a per-run mktemp).
@@ -59,6 +59,8 @@
 #      vm-stop (statics + a functional sandbox drive of the S3 worker).
 #   29. (R104) the LG game-audio path = the ICH9 HDA card (patcher statics
 #      + a functional add/idempotent/flip unit).
+#   30. (R105) the LG shmem size is RESPECTED (persisted pick + effective-
+#      size resolution; the functional three-mode unit).
 # Scratch: a per-run mktemp dir (cleaned on exit); zero host side effects.
 set -uo pipefail
 
@@ -1062,6 +1064,53 @@ if [[ "$_rc" == "0" ]] && grep -qF '<sound model="ich9"' "$H/out/vm-audio2.xml" 
   printf 'PASS: 29k a foreign sound model flips to ich9 (the old usb path)\n'; PASS=$((PASS+1))
 else
   printf 'FAIL: 29k flip rc=%s, xml: %s\n' "$_rc" "$(grep -oE '<sound[^>]*>' "$H/out/vm-audio2.xml" 2>/dev/null || echo none)" >&2; FAIL=$((FAIL+1)); FAILED+=("29k hda flip")
+fi
+
+# 30 (R105): the LG shmem size is RESPECTED — the user's explicit size-menu
+# pick is PERSISTED (VFIO_LG_SHMEM_SIZE) and every auto path resolves the
+# EFFECTIVE size (persisted pick > the VM's existing shmem > 64) instead of
+# stomping back to the default (the live report: a 512MB 4K pick was reset
+# to 64 by a --install-dynamic-binding re-run).
+ck_grep "30a the effective-size helper is defined" '_lg_effective_shmem_size()' "$REPO/vfio.sh"
+ck_grep "30b resolution order 1: the persisted conf pick" '/^VFIO_LG_SHMEM_SIZE=/' "$REPO/vfio.sh"
+ck_grep "30c resolution order 2: the existing VM shmem (the R48g helper)" '_lg_vm_shmem_info "$_xml" 2>/dev/null | cut -f2' "$REPO/vfio.sh"
+ck_grep "30d the size-menu pick is persisted" 'rewrite_conf_key "VFIO_LG_SHMEM_SIZE" "$size"' "$REPO/vfio.sh"
+ck_grep "30e the menu shows the current effective size first" 'Current shared-memory size in effect' "$REPO/vfio.sh"
+ck_grep "30f _lg_apply_to_vm resolves the effective size when none is given" '_size="$(_lg_effective_shmem_size)"' "$REPO/vfio.sh"
+ck_grep "30g the conf default is empty (AUTO)" 'VFIO_LG_SHMEM_SIZE=""' "$REPO/vfio.sh"
+ck_grep "30h the sync map carries the key" '[VFIO_LG_SHMEM_SIZE]=""' "$REPO/vfio.sh"
+# 30i-30k functional: the helper VERBATIM (with the REAL _lg_vm_shmem_info),
+# driven through all three resolution modes. NOTE the R102 lesson: the XML
+# goes into a NAMED var — a function called via < <(...) with no args has
+# its own empty positional params.
+sed -n '/^_lg_effective_shmem_size()/,/^}/p' "$REPO/vfio.sh" > "$H/lgszfn.sh"
+sed -n '/^_lg_vm_shmem_info()/,/^}/p' "$REPO/vfio.sh" > "$H/lginfofn.sh"
+cat > "$H/out/lgsz-run.sh" <<'LGSZEOF'
+#!/usr/bin/env bash
+CONF_FILE="$1"; LG_DEFAULT_SIZE=64; _X="$2"
+_list_guest_gpu_vms() { printf '%s\0%s\0' 'GAMING' "$_X"; }
+source "$3"; source "$4"
+_lg_effective_shmem_size
+LGSZEOF
+printf 'VFIO_LG_SHMEM_SIZE="512"\n' > "$H/out/lgsz-conf-a"
+_r="$(bash "$H/out/lgsz-run.sh" "$H/out/lgsz-conf-a" '<domain></domain>' "$H/lgszfn.sh" "$H/lginfofn.sh" 2>/dev/null || true)"
+if [[ "$_r" == "512" ]]; then
+  printf 'PASS: 30i the persisted pick (512) wins over everything\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 30i persisted-pick mode gave %s (wanted 512)\n' "$_r" >&2; FAIL=$((FAIL+1)); FAILED+=("30i persisted pick wins")
+fi
+printf 'OTHER=1\n' > "$H/out/lgsz-conf-b"
+_r="$(bash "$H/out/lgsz-run.sh" "$H/out/lgsz-conf-b" "<domain><devices><shmem name='looking-glass'><model type='ivshmem-plain'/><size unit='M'>256</size></shmem></devices></domain>" "$H/lgszfn.sh" "$H/lginfofn.sh" 2>/dev/null || true)"
+if [[ "$_r" == "256" ]]; then
+  printf 'PASS: 30j the existing VM shmem (256) is detected + respected\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 30j VM-detect mode gave %s (wanted 256)\n' "$_r" >&2; FAIL=$((FAIL+1)); FAILED+=("30j VM size respected")
+fi
+_r="$(bash "$H/out/lgsz-run.sh" "$H/out/lgsz-conf-b" '<domain><devices></devices></domain>' "$H/lgszfn.sh" "$H/lginfofn.sh" 2>/dev/null || true)"
+if [[ "$_r" == "64" ]]; then
+  printf 'PASS: 30k a fresh setup falls back to the 64 default\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 30k fresh mode gave %s (wanted 64)\n' "$_r" >&2; FAIL=$((FAIL+1)); FAILED+=("30k fresh default")
 fi
 
 echo

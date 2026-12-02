@@ -2887,13 +2887,54 @@ else
   printf 'PASS: R44 install_live_attach does not apply LG to a with-gpu variant dump\n'
 fi
 assert_contains_text \
-  "R42 install_live_attach installs the LG host-side defaults (success path)" \
-  '_install_looking_glass_defaults "$LG_DEFAULT_SIZE"' \
+  "R42 install_live_attach installs the LG host-side defaults (success path; R105 lockstep: no explicit size — the effective size resolves inside)" \
+  '_install_looking_glass_defaults' \
   "$_la_fn"
 assert_contains_text \
-  "R42 install_live_attach refreshes LG host-side on the already-active path" \
-  '_install_looking_glass_defaults "$LG_DEFAULT_SIZE"' \
+  "R42 install_live_attach refreshes LG host-side on the already-active path (R105 lockstep: no explicit size)" \
+  '_install_looking_glass_defaults' \
   "$_la_fn"
+# --- R105: the LG shmem size is RESPECTED (persisted pick + effective-size resolution) ---
+assert_contains_file \
+  "R105 the effective-size helper is defined" \
+  '_lg_effective_shmem_size()' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R105 resolution order 1: the persisted conf pick" \
+  '/^VFIO_LG_SHMEM_SIZE=/' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R105 resolution order 2: the existing VM shmem via the R48g helper" \
+  '_lg_vm_shmem_info "$_xml" 2>/dev/null | cut -f2' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R105 the size-menu pick is persisted" \
+  'rewrite_conf_key "VFIO_LG_SHMEM_SIZE" "$size"' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R105 the menu shows the current effective size first" \
+  'Current shared-memory size in effect' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R105 _lg_apply_to_vm resolves the effective size when none is given" \
+  '_size="$(_lg_effective_shmem_size)"' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R105 the conf default is empty (AUTO)" \
+  'VFIO_LG_SHMEM_SIZE=""' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R105 the sync map carries the key" \
+  '[VFIO_LG_SHMEM_SIZE]=""' \
+  "$VFIO_SCRIPT"
+# No explicit-64 stomp call may remain in the install paths (the live bug).
+if grep -Fq '_lg_apply_to_vm "$_tmp_vm" "$LG_DEFAULT_SIZE"' "$VFIO_SCRIPT" 2>/dev/null \
+   || grep -Fq '_install_looking_glass_defaults "$LG_DEFAULT_SIZE"' "$VFIO_SCRIPT" 2>/dev/null; then
+  printf 'FAIL: R105 an explicit-64 stomp call still exists in the install paths\n' >&2
+  record_failure "R105 no explicit-64 shmem stomp call remains"
+else
+  printf 'PASS: R105 no explicit-64 shmem stomp call remains in the install paths\n'
+fi
 assert_contains_text \
   "R42 _lg_apply_to_vm attaches the shmem device" \
   '_lg_attach_shmem_to_vm "$_file" "$_size"' \

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R105 — bumped on every change; the full history is in changelog.md.
+# Revision: R106 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -898,7 +898,19 @@ SCRIPT_NAME="$(basename "$0")"
 # current effective size before the pick. (The live case: a 512MB 4K pick
 # was being reset to 64 by --install-dynamic-binding re-runs; the tmpfiles.d
 # entry carries NO size, so the install paths were the only stomp source.)
-SCRIPT_REVISION="R105"
+# R106 (the live report: "vfio maintence ran but no vm was changed
+# running/unknown shut of and re run"): the LOCALE bug — this host's virsh
+# speaks Swedish, so domstate prints "avstängd" for a shut-off VM, and the
+# R101/R103 state gates (_maintenance_enable_vm, _maintenance_revert_vm,
+# vm_stop_domain) compared against the English "shut off"/"running" WITHOUT
+# pinning LC_ALL=C — a perfectly shut-off VM read as "running (avstängd)"
+# and every maintenance/vm-stop run refused with "No VM was changed
+# (running/unknown)". Verified live: raw domstate = avstängd; LC_ALL=C
+# domstate = "shut off". All three sites now pinned — the audit found they
+# were the ONLY unpinned domstate calls in the whole script (the established
+# discipline, R77's lesson), now enforced by a regression guard that fails on
+# any future unpinned domstate capture.
+SCRIPT_REVISION="R106"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -14736,7 +14748,7 @@ PYMEOF
 _maintenance_enable_vm() {
   local _dom="$1" _xml="$2" _flag="$3"
   local _st _rec _model_type _model_attrs _tmp _rc
-  _st="$(timeout 10 virsh -c qemu:///system domstate "$_dom" 2>/dev/null | head -1 || true)"
+  _st="$(LC_ALL=C timeout 10 virsh -c qemu:///system domstate "$_dom" 2>/dev/null | head -1 || true)"
   if [[ "$_st" != "shut off" ]]; then
     note "  '$_dom': running ($_st) — shut it off and re-run to enable maintenance."
     return 1
@@ -14801,7 +14813,7 @@ _maintenance_enable_vm() {
 _maintenance_revert_vm() {
   local _dom="$1" _flag="$2"
   local _st _rmode _vtype _vattrs _tmp _rc _cur_rec
-  _st="$(timeout 10 virsh -c qemu:///system domstate "$_dom" 2>/dev/null | head -1 || true)"
+  _st="$(LC_ALL=C timeout 10 virsh -c qemu:///system domstate "$_dom" 2>/dev/null | head -1 || true)"
   if [[ "$_st" != "shut off" ]]; then
     note "  '$_dom': running ($_st) — shut it off and re-run to revert maintenance."
     return 1
@@ -15164,7 +15176,7 @@ vm_stop_domain() {
   readable_file "$CONF_FILE" || die "Missing $CONF_FILE. Run --install-dynamic-binding first."
   have_cmd virsh || die "virsh not available."
   local _st
-  _st="$(timeout 10 virsh -c qemu:///system domstate "$_dom" 2>/dev/null | head -1 || true)"
+  _st="$(LC_ALL=C timeout 10 virsh -c qemu:///system domstate "$_dom" 2>/dev/null | head -1 || true)"
   if [[ "$_st" != "running" ]]; then
     note "'$_dom' is not running ($_st) — nothing to stop."
     return 0

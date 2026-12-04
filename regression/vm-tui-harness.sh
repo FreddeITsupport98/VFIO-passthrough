@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vm-tui-harness.sh — the consolidated R82-R105 validation suite for the
+# vm-tui-harness.sh — the consolidated R82-R106 validation suite for the
 # built-in VM manager, the Looking Glass integration, and the debug
 # windows (relocated into the repo at R95 after /tmp wiped the scratch
 # harness TWICE in one arc; the scratch dir is now a per-run mktemp).
@@ -61,6 +61,8 @@
 #      + a functional add/idempotent/flip unit).
 #   30. (R105) the LG shmem size is RESPECTED (persisted pick + effective-
 #      size resolution; the functional three-mode unit).
+#   31. (R106) every domstate capture is locale-pinned (the Swedish-virsh
+#      fix; the no-unpinned-capture guard).
 # Scratch: a per-run mktemp dir (cleaned on exit); zero host side effects.
 set -uo pipefail
 
@@ -1111,6 +1113,20 @@ if [[ "$_r" == "64" ]]; then
   printf 'PASS: 30k a fresh setup falls back to the 64 default\n'; PASS=$((PASS+1))
 else
   printf 'FAIL: 30k fresh mode gave %s (wanted 64)\n' "$_r" >&2; FAIL=$((FAIL+1)); FAILED+=("30k fresh default")
+fi
+
+# 31 (R106): the Swedish-virsh locale fix — a shut-off VM reports "avstängd"
+# on this host, so an UNPINNED domstate comparison against the English
+# "shut off" read every shut-off VM as running (maintenance + vm-stop
+# refused with "No VM was changed (running/unknown)"). Verified live:
+# raw domstate = avstängd; LC_ALL=C domstate = "shut off".
+ck_not_grep "31a no unpinned domstate capture remains (the locale bug)" '_st="$(timeout' "$REPO/vfio.sh"
+ck_grep "31b the maintenance/vm-stop state gates are locale-pinned" 'LC_ALL=C timeout 10 virsh -c qemu:///system domstate "$_dom"' "$REPO/vfio.sh"
+_n_pinned="$(grep -c 'LC_ALL=C timeout 10 virsh -c qemu:///system domstate' "$REPO/vfio.sh" 2>/dev/null || echo 0)"
+if [[ "$_n_pinned" == "3" ]]; then
+  printf 'PASS: 31c all three former stomp gates are pinned (enable + revert + vm-stop)\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 31c expected 3 pinned domstate gates, saw %s\n' "$_n_pinned" >&2; FAIL=$((FAIL+1)); FAILED+=("31c three pinned gates")
 fi
 
 echo

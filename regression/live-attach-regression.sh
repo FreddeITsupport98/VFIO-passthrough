@@ -2935,6 +2935,17 @@ if grep -Fq '_lg_apply_to_vm "$_tmp_vm" "$LG_DEFAULT_SIZE"' "$VFIO_SCRIPT" 2>/de
 else
   printf 'PASS: R105 no explicit-64 shmem stomp call remains in the install paths\n'
 fi
+# --- R106: every domstate capture is locale-pinned (the Swedish-virsh fix) ---
+if grep -Fq '_st="$(timeout' "$VFIO_SCRIPT" 2>/dev/null; then
+  printf 'FAIL: R106 an unpinned domstate capture remains (locale bug: a shut-off VM reads as running)\n' >&2
+  record_failure "R106 every domstate capture is LC_ALL=C-pinned"
+else
+  printf 'PASS: R106 no unpinned domstate capture remains\n'
+fi
+assert_contains_file \
+  "R106 the maintenance/vm-stop state gates are locale-pinned" \
+  'LC_ALL=C timeout 10 virsh -c qemu:///system domstate "$_dom"' \
+  "$VFIO_SCRIPT"
 assert_contains_text \
   "R42 _lg_apply_to_vm attaches the shmem device" \
   '_lg_attach_shmem_to_vm "$_file" "$_size"' \

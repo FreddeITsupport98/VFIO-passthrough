@@ -3121,6 +3121,64 @@ assert_contains_file \
   "R118 the tray distinguishes could-not-run from a card FAIL" \
   'The S3 cycle could NOT RUN — the suspend was refused' \
   "$VFIO_SCRIPT"
+# --- R119: the CanSuspend preflight (the AllowSuspend=no / polkit class) ---
+assert_contains_file \
+  "R119 the preflight refuses when logind denies suspend (CanSuspend=no)" \
+  'REFUSE: logind says suspend is NOT permitted (CanSuspend=no)' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R119 the refusal lists blocker class 1 (the AllowSuspend=no drop-ins)" \
+  'AllowSuspend=no drop-ins: grep -r AllowSuspend /etc/systemd/logind.conf.d/ /etc/systemd/sleep.conf.d/' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R119 the refusal lists blocker class 2 (polkit) + class 3 (boot re-apply)" \
+  "boot-time re-apply services: systemctl list-unit-files | grep -iE 'sleep|suspend|usb.power'" \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R119 the worker pre-checks CanSuspend before arming the RTC alarm" \
+  'logind refuses suspend (CanSuspend=no — an AllowSuspend=no drop-in or a polkit deny rule, not a mask)' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R119 the worker abort journals systemctl's own refusal text (exact cause)" \
+  'systemctl suspend failed ($(printf' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R119 the CLI abort note names all three cause classes in fix order" \
+  "2) an anti-sleep tool's AllowSuspend=no drop-in or polkit deny rule" \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R119 the tray could-not-run notify names the whole class (not just the mask)" \
+  'masked targets (sudo systemctl unmask sleep.target suspend.target)' \
+  "$VFIO_SCRIPT"
+# --- R120: the tray relaunch after a menu/CLI update (the display-less env fix) ---
+assert_contains_file \
+  "R120 the session-env scan keeps going until an env actually carries a display var" \
+  "if grep -qE '^(WAYLAND_DISPLAY|DISPLAY)=' <<<\"\$_env\" 2>/dev/null; then" \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R120 a display-less match is kept as the identity fallback, not returned" \
+  "[[ -n \"\$_fallback\" ]] || _fallback=\"\$_env\"" \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R120 the socket fallback merges the identity keys with the socket display" \
+  "printf 'WAYLAND_DISPLAY=%s\n%s\n' \"\$_sock\" \"\$_fallback\"" \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R120 the relaunch is retried with a fresh session-env discovery" \
+  'for _attempt in 1 2; do' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R120 the relaunch liveness is polled (bounded), not a fixed sleep-1 check" \
+  'for _wait in 1 2 3 4 5 6; do' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R120 the relaunch forwards the session DBus address + the USER's runtime dir" \
+  'for _ik in XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP KDE_FULL_SESSION DBUS_SESSION_BUS_ADDRESS; do' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R120 the success message names the ACTUAL user (the single-quoted slip lock)" \
+  "Launched vfio-hotplug-tray for '\$_user' (fresh instance running the latest code" \
+  "$VFIO_SCRIPT"
 assert_contains_text \
   "R107 the tray menu keeps its real actions (Toggle hotplug)" \
   'menu.addAction("Toggle hotplug")' \

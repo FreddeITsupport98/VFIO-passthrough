@@ -1011,6 +1011,20 @@ H="${R82_H:?}"
 printf 'logger-line: %s\n' "$*" >> "$H/out/s3-logger"
 exit 0
 EOF
+# R119: the CanSuspend stub — the worker now ASKS logind before sleeping
+# (the AllowSuspend=no / polkit blocker class). Controlled by
+# $H/out/busctl-answer ("yes"/"no"; missing = yes) so the drives stay
+# host-independent (the REAL busctl would answer for the live host).
+cat > "$H/s3bin/busctl" <<'EOF'
+#!/usr/bin/env bash
+H="${R82_H:?}"
+if [[ "$(cat "$H/out/busctl-answer" 2>/dev/null || echo yes)" == "no" ]]; then
+  printf 's "no"\n'
+else
+  printf 's "yes"\n'
+fi
+exit 0
+EOF
 chmod +x "$H/s3bin/"*
 rm -f "$H/out/s3-calls" "$H/out/s3state/s3-reset-last.ts" "$H/out/s3state/s3-test-pass.log"
 R82_H="$H" VFIO_DYNAMIC_DIR="$H/out/s3state" PATH="$H/s3bin:/usr/bin:/bin" \
@@ -1027,6 +1041,20 @@ if [[ "$_n_s3" == "$_n_s3b" ]]; then
 else
   printf 'FAIL: 28t the second run cycled again (%s -> %s)\n' "$_n_s3" "$_n_s3b" >&2; FAIL=$((FAIL+1)); FAILED+=("28t s3 cooldown")
 fi
+
+# 28u (R119): with logind answering CanSuspend=no the worker must ABORT
+# (exit 2, the abort class) BEFORE any rtcwake/systemctl call — the
+# AllowSuspend=no / polkit blocker class (healthy targets, refused verb).
+printf 'no\n' > "$H/out/busctl-answer"
+rm -f "$H/out/s3state/s3-reset-last.ts" "$H/out/s3-calls"
+R82_H="$H" VFIO_DYNAMIC_DIR="$H/out/s3state" PATH="$H/s3bin:/usr/bin:/bin" \
+  bash "$H/s3worker.sh" manual >/dev/null 2>&1 || true
+if [[ ! -s "$H/out/s3-calls" ]] && grep -q 'ABORT: logind refuses suspend' "$H/out/s3-logger" 2>/dev/null; then
+  printf 'PASS: 28u CanSuspend=no aborts before any rtcwake/systemctl call\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 28u CanSuspend=no run: calls=%s logger=%s\n' "$(cat "$H/out/s3-calls" 2>/dev/null | tr '\n' ';' || echo none)" "$(grep 'ABORT:' "$H/out/s3-logger" 2>/dev/null | tail -1)" >&2; FAIL=$((FAIL+1)); FAILED+=("28u cansuspend abort")
+fi
+printf 'yes\n' > "$H/out/busctl-answer"
 
 # 29 (R104): the LG game-audio path is now the emulated ICH9 HDA card — the
 # live fix (default-device switch + both exclusive-mode boxes off in Windows)

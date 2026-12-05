@@ -1062,7 +1062,7 @@ SCRIPT_NAME="$(basename "$0")"
 # from the health-FAIL's 1), and both the CLI and the tray distinguish
 # them — a failed suspend reports "the cycle could not run" with the
 # streak UNCHANGED, never "the card did not answer".
-SCRIPT_REVISION="R118"
+SCRIPT_REVISION="R120"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -15276,12 +15276,32 @@ else
 fi
 command -v rtcwake  >/dev/null 2>&1 || wr_die "rtcwake not available"
 command -v systemctl >/dev/null 2>&1 || wr_die "systemctl not available"
+# 4b. R119: logind must actually PERMIT the suspend — an anti-sleep tool can
+#     block the verb WITHOUT masking anything (AllowSuspend=no drop-ins under
+#     /etc/systemd/logind.conf.d or sleep.conf.d, or a polkit deny rule): the
+#     targets all report healthy and `systemctl suspend` is still refused. The
+#     live case: a USB "autosuspend disabler" script had installed ALL the
+#     blocker classes at once (masks + drop-ins + a boot-time re-apply
+#     service). CanSuspend ASKS logind without sleeping; "challenge" is fine
+#     (this worker runs as root); only a flat "no" is fatal — and it aborts
+#     BEFORE the RTC alarm is ever armed (the detached hook path runs no CLI
+#     preflight, so this is the defense in depth).
+if command -v busctl >/dev/null 2>&1; then
+  _cs="$(busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanSuspend 2>/dev/null | awk '{print $2}' | tr -d '"')"
+  [[ "$_cs" != "no" ]] || wr_die "logind refuses suspend (CanSuspend=no — an AllowSuspend=no drop-in or a polkit deny rule, not a mask)"
+fi
 
 # 5. RTC alarm ONLY, then suspend via systemd (logind/session + future sleep
 #    hooks stay correct; rtcwake -m mem would bypass them).
 wr_log "setting RTC alarm (${S3_SECS}s) and suspending to RAM (deep)"
 rtcwake -m no -s "$S3_SECS" >/dev/null 2>&1 || wr_die "rtcwake -m no failed (no alarm set — not sleeping)"
-systemctl suspend >/dev/null 2>&1 || wr_die "systemctl suspend failed"
+# R119: capture systemctl's own refusal text ("Sleep verb ... not supported"
+# / "Access denied") into the ABORT journal line so the journal names the
+# exact cause instead of a bare "failed".
+_suspend_err=""
+if ! _suspend_err="$(systemctl suspend 2>&1)"; then
+  wr_die "systemctl suspend failed ($(printf '%s' "$_suspend_err" | tail -n 1))"
+fi
 # (the host sleeps here; the RTC alarm wakes it ~S3_SECS later)
 
 # 6. Post-resume health check: the card must answer with a real vendor id.
@@ -15372,6 +15392,28 @@ s3_reset_preflights() {
     note "REFUSE: suspend.target is MASKED — systemctl suspend would fail instantly (the S3 cycle"
     note "      would abort before the card is ever probed). YOU must enable the service first — run:"
     say "  sudo systemctl unmask suspend.target"
+    return 1
+  fi
+  # R119: the targets can be perfectly healthy and logind can STILL refuse —
+  # anti-sleep tools block the verb WITHOUT masking (AllowSuspend=no drop-ins
+  # in /etc/systemd/logind.conf.d or sleep.conf.d, or a polkit deny rule), and
+  # a boot-time "self-heal" service can re-apply them at EVERY boot. The live
+  # case: a USB autosuspend-disabler script installed all three blocker
+  # classes — unmasking suspend.target alone "changed nothing" because logind
+  # kept answering CanSuspend=no. Ask logind directly (a QUERY — it never
+  # sleeps); "challenge" is fine (the test runs as root via sudo/pkexec).
+  local _cansusp=""
+  if have_cmd busctl; then
+    _cansusp="$(busctl call org.freedesktop.login1 /org/freedesktop/login1 \
+      org.freedesktop.login1.Manager CanSuspend 2>/dev/null | awk '{print $2}' | tr -d '"')"
+  fi
+  if [[ "$_cansusp" == "no" ]]; then
+    note "REFUSE: logind says suspend is NOT permitted (CanSuspend=no) — the sleep targets are fine;"
+    note "      an anti-sleep tool has blocked the verb itself. Find and remove ALL of:"
+    note "   1) AllowSuspend=no drop-ins: grep -r AllowSuspend /etc/systemd/logind.conf.d/ /etc/systemd/sleep.conf.d/"
+    note "   2) polkit deny rules:        grep -ril suspend /etc/polkit-1/rules.d/"
+    note "   3) boot-time re-apply services: systemctl list-unit-files | grep -iE 'sleep|suspend|usb.power'"
+    note "      (the live culprit installed all three AND masked the targets; its boot service re-blocked every boot)"
     return 1
   fi
   return 0
@@ -15484,7 +15526,11 @@ s3_reset_test() {
   elif (( _rc == 2 )); then
     say "✖ The S3 cycle could NOT RUN (worker rc=2) — the suspend was refused or the cycle aborted BEFORE the card was probed."
     note "The streak is UNCHANGED (${_passes}/5) — there was no card verdict. See: journalctl -t vfio-dynamic | grep s3reset"
-    note "(the live cause was a masked suspend.target — fix: sudo systemctl unmask suspend.target)."
+    note "Common causes, in fix order: 1) masked targets — sudo systemctl unmask sleep.target suspend.target;"
+    note "2) an anti-sleep tool's AllowSuspend=no drop-in or polkit deny rule (logind answers CanSuspend=no even"
+    note "   with nothing masked — remove the drop-ins under /etc/systemd/logind.conf.d / sleep.conf.d + the"
+    note "   suspend polkit rules); 3) a boot-time service that re-applies either at EVERY boot (disable it too,"
+    note "   or the fix evaporates on the next reboot). The ABORT line above names the exact refusal."
   else
     say "✖ FAIL (worker rc=$_rc) — consecutive passes reset: ${_passes}/5."
     note "The card did not answer after the S3 cycle; see the notes above + the journal (vfio-dynamic, s3reset:)."
@@ -16016,27 +16062,46 @@ ensure_notify_send() {
 # /run/user/<uid>. Best-effort: prints nothing when no session is found
 # (the caller falls back to the inherited env).
 _tray_session_display_env() {
-  local _user="$1" _proc _pat _env _uid _sock
+  local _user="$1" _proc _pat _env _uid _sock _fallback=""
   [[ -n "$_user" ]] || return 0
+  # R120: the FIRST match is NOT good enough — kwin_wayland (first in the
+  # pattern list) is the compositor itself and its environ typically carries
+  # the desktop-identity keys but NO WAYLAND_DISPLAY/DISPLAY, so the R61 form
+  # returned an identity-only env and the tray relaunch went out
+  # DISPLAY-LESS (the live report: after --install-live-attach from the menu
+  # or CLI the old tray was killed, the new one exited cleanly, and a
+  # re-login was needed). Keep scanning until a process's environ actually
+  # CARRIES a display var; keep a display-less match only as an identity
+  # fallback to merge with the socket fallback below.
   for _pat in kwin_wayland plasmashell gnome-shell sway hyprland Xorg wayfire labwc river niri; do
     while IFS= read -r _proc; do
       [[ -n "$_proc" ]] || continue
-      _env="$(tr '\0' '\n' <"/proc/$_proc/environ" 2>/dev/null | grep -E '^(WAYLAND_DISPLAY|DISPLAY|XDG_CURRENT_DESKTOP|XDG_SESSION_DESKTOP|KDE_FULL_SESSION)=' || true)"
-      if [[ -n "$_env" ]]; then
+      _env="$(tr '\0' '\n' <"/proc/$_proc/environ" 2>/dev/null | grep -E '^(WAYLAND_DISPLAY|DISPLAY|DBUS_SESSION_BUS_ADDRESS|XDG_CURRENT_DESKTOP|XDG_SESSION_DESKTOP|KDE_FULL_SESSION)=' || true)"
+      [[ -n "$_env" ]] || continue
+      if grep -qE '^(WAYLAND_DISPLAY|DISPLAY)=' <<<"$_env" 2>/dev/null; then
         printf '%s\n' "$_env"
         return 0
       fi
+      [[ -n "$_fallback" ]] || _fallback="$_env"
     done < <(pgrep -u "$_user" -x "$_pat" 2>/dev/null || true)
   done
   _uid="$(id -u "$_user" 2>/dev/null || true)"
   if [[ -n "$_uid" ]]; then
     for _sock in wayland-0 wayland-1; do
       if [[ -S "/run/user/$_uid/$_sock" ]]; then
-        echo "WAYLAND_DISPLAY=$_sock"
+        # R120: merge the identity keys (from the compositor environ, when
+        # found) with the socket-derived display, so the relaunched applet
+        # gets the same environment a session child would have.
+        if [[ -n "$_fallback" ]]; then
+          printf 'WAYLAND_DISPLAY=%s\n%s\n' "$_sock" "$_fallback"
+        else
+          echo "WAYLAND_DISPLAY=$_sock"
+        fi
         return 0
       fi
     done
   fi
+  [[ -n "$_fallback" ]] && printf '%s\n' "$_fallback"
   return 0
 }
 
@@ -16864,7 +16929,7 @@ def do_s3_test():
     if rc == 0:
         notify("VFIO S3", "PASS — the card is alive after the S3 cycle. Streak: %s/5 (5 consecutive passes unlock the automatic cycle)." % s3_streak())
     elif rc == 2:
-        notify("VFIO S3", "The S3 cycle could NOT RUN — the suspend was refused (no card verdict; the streak is unchanged). Fix: sudo systemctl unmask suspend.target — then see: journalctl -t vfio-dynamic | grep s3reset", "critical")
+        notify("VFIO S3", "The S3 cycle could NOT RUN — the suspend was refused (no card verdict; the streak is unchanged). Common causes: masked targets (sudo systemctl unmask sleep.target suspend.target), an anti-sleep tool's AllowSuspend=no drop-in or polkit deny rule, or a boot service re-applying either at every boot. See: journalctl -t vfio-dynamic | grep s3reset", "critical")
     else:
         notify("VFIO S3", "FAIL (rc=%s) — the card did not answer after the cycle; streak reset to %s/5. See: journalctl -t vfio-dynamic (s3reset)." % (rc, s3_streak()), "critical")
 
@@ -17224,34 +17289,64 @@ DESKEOF
       # nothing — the applet now exits cleanly with an actionable message
       # instead of aborting, and the autostart starts it inside the session
       # on login.
-      local _rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u "$_user" 2>/dev/null || echo 0)}"
-      if (( ! DRY_RUN )) && [[ -d "$_rt" ]]; then
-        local _disp_env _wd="" _xd=""
-        local -a _env_args=(XDG_RUNTIME_DIR="$_rt")
-        _disp_env="$(_tray_session_display_env "$_user" 2>/dev/null || true)"
-        _wd="$(awk -F= '/^WAYLAND_DISPLAY=/{print $2; exit}' <<<"$_disp_env" 2>/dev/null || true)"
-        _xd="$(awk -F= '/^DISPLAY=/{print $2; exit}' <<<"$_disp_env" 2>/dev/null || true)"
-        if [[ -z "$_wd" ]]; then _wd="${WAYLAND_DISPLAY:-}"; fi
-        if [[ -z "$_xd" ]]; then _xd="${DISPLAY:-}"; fi
-        if [[ -n "$_wd" ]]; then _env_args+=(WAYLAND_DISPLAY="$_wd"); fi
-        if [[ -n "$_xd" ]]; then _env_args+=(DISPLAY="$_xd"); fi
-        # R63: also forward the desktop identity (XDG_CURRENT_DESKTOP /
-        # XDG_SESSION_DESKTOP / KDE_FULL_SESSION) from the session environ so
-        # the applet — and any Qt app launched this way — resolves the desktop
-        # deterministically (e.g. picks the native KDE dialogs).
-        local _ik _iv
-        for _ik in XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP KDE_FULL_SESSION; do
-          _iv="$(grep -m1 -E "^$_ik=" <<<"$_disp_env" 2>/dev/null || true)"
-          if [[ -n "$_iv" ]]; then _env_args+=("$_iv"); fi
+      # R120: the runtime dir MUST be the target user's — a sudo-inherited
+      # XDG_RUNTIME_DIR can point at root's /run/user/0, which is useless
+      # (wrong session bus + sockets) for an applet launched as $_user.
+      local _rt
+      _rt="/run/user/$(id -u "$_user" 2>/dev/null || echo 0)"
+      [[ -d "$_rt" ]] || _rt="${XDG_RUNTIME_DIR:-}"
+      if (( ! DRY_RUN )) && [[ -n "$_rt" && -d "$_rt" ]]; then
+        local _disp_env _wd="" _xd="" _attempt _alive _wait
+        local -a _env_args
+        # R120: the relaunch is now RETRIED (2 attempts, a fresh discovery
+        # each time) and liveness is POLLED (bounded) instead of the old
+        # fixed sleep-1 check — the live report: after a menu/CLI update the
+        # old tray was killed and the new one never came back (a re-login
+        # was needed) because the discovery had returned a display-less env
+        # (see the R120 fix in _tray_session_display_env). The success
+        # message only prints when the fresh instance is STILL ALIVE.
+        for _attempt in 1 2; do
+          _env_args=(XDG_RUNTIME_DIR="$_rt")
+          _disp_env="$(_tray_session_display_env "$_user" 2>/dev/null || true)"
+          _wd="$(awk -F= '/^WAYLAND_DISPLAY=/{print $2; exit}' <<<"$_disp_env" 2>/dev/null || true)"
+          _xd="$(awk -F= '/^DISPLAY=/{print $2; exit}' <<<"$_disp_env" 2>/dev/null || true)"
+          if [[ -z "$_wd" ]]; then _wd="${WAYLAND_DISPLAY:-}"; fi
+          if [[ -z "$_xd" ]]; then _xd="${DISPLAY:-}"; fi
+          if [[ -n "$_wd" ]]; then _env_args+=(WAYLAND_DISPLAY="$_wd"); fi
+          if [[ -n "$_xd" ]]; then _env_args+=(DISPLAY="$_xd"); fi
+          # R63: also forward the desktop identity (XDG_CURRENT_DESKTOP /
+          # XDG_SESSION_DESKTOP / KDE_FULL_SESSION) from the session environ so
+          # the applet — and any Qt app launched this way — resolves the desktop
+          # deterministically (e.g. picks the native KDE dialogs).
+          # R120: DBUS_SESSION_BUS_ADDRESS too — the relaunched applet needs
+          # the real session bus for its notifications, and the USER's runtime
+          # dir (never a sudo-inherited one) for the session sockets.
+          local _ik _iv
+          for _ik in XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP KDE_FULL_SESSION DBUS_SESSION_BUS_ADDRESS; do
+            _iv="$(grep -m1 -E "^$_ik=" <<<"$_disp_env" 2>/dev/null || true)"
+            if [[ -n "$_iv" ]]; then _env_args+=("$_iv"); fi
+          done
+          # setsid-detach so the tray survives this sudo/install process exiting
+          # (a bare & child would get SIGHUP when the controlling tty closes).
+          setsid runuser -u "$_user" -- env "${_env_args[@]}" \
+            "$LIVE_ATTACH_TRAY" </dev/null >/dev/null 2>&1 &
+          # R120: bounded liveness poll — the applet counts as relaunched only
+          # when its process is STILL ALIVE after the poll (the old fixed
+          # sleep-1 check raced the applet's own startup/exit).
+          _alive=0
+          for _wait in 1 2 3 4 5 6; do
+            sleep 1
+            if pgrep -u "$_user" -f "python3 ${LIVE_ATTACH_TRAY}\$" >/dev/null 2>&1; then
+              _alive=1
+              break
+            fi
+          done
+          (( _alive )) && break
+          if (( _attempt == 1 )); then
+            note "WARN: the first tray relaunch did not stay running for '$_user' (WAYLAND_DISPLAY=${_wd:-<none>} DISPLAY=${_xd:-<none>}); retrying with a fresh session-env discovery..."
+          fi
         done
-        # setsid-detach so the tray survives this sudo/install process exiting
-        # (a bare & child would get SIGHUP when the controlling tty closes).
-        setsid runuser -u "$_user" -- env "${_env_args[@]}" \
-          "$LIVE_ATTACH_TRAY" </dev/null >/dev/null 2>&1 &
-        # Verify the fresh instance stayed up (it loads the just-regenerated
-        # code; if it died on launch, the autostart covers it on next login).
-        sleep 1
-        if pgrep -u "$_user" -f "python3 ${LIVE_ATTACH_TRAY}\$" >/dev/null 2>&1; then
+        if (( _alive )); then
           say "Launched vfio-hotplug-tray for '$_user' (fresh instance running the latest code; WAYLAND_DISPLAY=${_wd:-<none>} DISPLAY=${_xd:-<none>})."
         else
           note "WARN: vfio-hotplug-tray did not stay running for '$_user' (launch env: WAYLAND_DISPLAY=${_wd:-<none>} DISPLAY=${_xd:-<none>}); the autostart will start it on next Plasma login. Test from your session: vfio-hotplug-tray"

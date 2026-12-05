@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R110 — bumped on every change; the full history is in changelog.md.
+# Revision: R115 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -966,7 +966,68 @@ SCRIPT_NAME="$(basename "$0")"
 # proven-surviving boot-0 path); flipping to OFF = the next cold attach is
 # the clean first-attach-from-amdgpu. A no-op whenever the card is already
 # on amdgpu (the normal parked-between-sessions state under R108).
-SCRIPT_REVISION="R110"
+# R111 (the live report: "i already done that amd gpu crashed" — the user
+# tried VFIO_DYNAMIC_REBIND_HOST=1 and amdgpu CRASHED): the amdgpu-rebind
+# clean is UNSAFE on a BOOT VGA guest GPU (this host: 0e:00.0 boot_vga=1,
+# the host desktop runs on the OTHER card) — re-driving the Boot VGA card
+# mid-session re-arms the vgaarb/compositor crash class (the same reason
+# the conf warns REBIND_HOST=1 is only for cards that never hit the reset
+# bug). The shared clean now GUARDS on boot_vga: on Boot VGA it SKIPS the
+# rebind, logs (card-clean skipped reason=boot-vga), and points at the S3
+# cycle — the ONLY safe clean on this host (power, not driver). The
+# non-Boot-VGA path keeps the amdgpu rebind (safe there). The R110 clean
+# had never fired live (0 card-cleaned hits) — guarded before it could.
+# R112 (the user request: "add s3 to tray"): the S3 reset cycle is now in
+# the TRAY — two entries following the maintenance pattern: "S3 reset cycle
+# (currently ON/OFF)" (the state-aware toggle: enable runs --s3-reset-on
+# — the 5/5 gate's refusal is surfaced as its own notification with the
+# protocol spelled out — disable runs --s3-reset-off) and "S3 test one
+# cycle…" (a strong confirm — THE WHOLE HOST SLEEPS ~10s NOW — then
+# --s3-test, PASS/FAIL notified, the pass recorded toward the 5/5 gate).
+# The label refreshes from the conf (VFIO_DYNAMIC_S3_RESET); three new
+# polkit actions (dev.vfio.s3-reset-on/off/test, argv1-scoped,
+# auth_admin_keep — the established pattern) so the tray prompts cleanly.
+# R113 (the user request: "make sure it does not confuse with hotplugg
+# that should handle conflict make sure it is smart"): the S3 cycle is now
+# CONFLICT-AWARE with hotplug + maintenance: (1) the tray's S3 toggle
+# REFUSES while a maintenance session is active (the R108 do_toggle
+# refusal pattern — a toggle mid-session fights the remembered state);
+# (2) the enable dialog says it works WITH hotplug (both modes — it
+# power-cleans after every stop; complementary, not either/or) so the two
+# toggles can't be misread as alternatives; (3) the tray TOOLTIP appends
+# the S3 line when ON (the icon/tooltip tells the whole story: hotplug +
+# maintenance + S3); (4) the S3 WORKER itself skips while a maintenance
+# flag exists (defense in depth — the card is deliberately untouched on
+# amdgpu for the whole session, so a cycle adds a host sleep for nothing).
+# R114 (the user request: "make sure it is able to toogle only in dynamic
+# is it good idea?" — yes, and here is why): the S3 cycle is POWERED BY the
+# dynamic-binding hook (the worker fires from the hook's stopped phase;
+# early binding has no hook and its installer SWEEPS the worker) — enabling
+# S3 outside dynamic mode would be a SILENT NO-OP (the conf says ON, the
+# operator believes they are protected, nothing ever fires — the misleading-
+# state class). Gates added: --s3-reset-on REFUSES unless
+# VFIO_BINDING_MODE=dynamic (off stays allowed so a stale key can always be
+# cleared); remove_live_attach RESETS the conf key to 0 when it sweeps the
+# worker (no stale-ON after --install-early-binding / --reset — the
+# uninstaller rule); the TRAY toggle reads the binding mode from the
+# world-readable conf and refuses with the right message BEFORE pkexec.
+# R115 (the user request: "when in using s3 make sure that vm cant be
+# booted till s3 pass and ready for next us and can int survive forced
+# shutdown to?"): (1) the S3 START-GATE — the worker now writes an
+# s3-hold stamp at start (trap-cleared on EVERY exit) and the hook's
+# prepare phase WAITS (bounded 45s) for it to clear before binding, so a
+# rapid restart can never race the power-clean — the VM only starts on a
+# CLEAN (or honestly-FAILed) card; stale holds (>120s, a crashed worker)
+# are ignored as belt-and-suspenders. (2) the trigger is now PHASE-GATED
+# to actual stops (`$PHASE == stopped`) — the 'release' phase also fires
+# at migration / managed-save ends where the VM did NOT stop (the R95
+# forensics gate precedent); never sleep the host for those. (3) FORCED
+# SHUTDOWN coverage confirmed + documented: a virsh destroy fires the
+# same stopped/end phase (the R95 forensics logs reason=destroyed there),
+# so the S3 clean fires on forced stops too; a card that dies AT the
+# stop is caught by the worker's health check (FAIL verdict + the R96
+# fallback boots the VM GPU-less).
+SCRIPT_REVISION="R115"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -1144,6 +1205,9 @@ LIVE_ATTACH_POLKIT_ACTION="dev.vfio.live-attach-toggle"
 # scoping pattern as the hotplug toggle above).
 LIVE_ATTACH_MAINT_POLKIT="/usr/share/polkit-1/actions/dev.vfio.maintenance-mode.policy"
 LIVE_ATTACH_MAINT_POLKIT_ACTION="dev.vfio.maintenance-mode"
+# R112: the tray's S3 cycle actions (one policy file, three argv1-scoped
+# actions — the established pattern).
+S3_POLKIT="/usr/share/polkit-1/actions/dev.vfio.s3.policy"
 # R103: the S3 reset cycle worker (fired detached by the hook's stopped phase
 # via systemd-run, or foreground by --s3-test). Generated by
 # install_s3_reset_worker; swept by remove_live_attach (--reset / early).
@@ -13181,6 +13245,32 @@ _dead_gpu_fallback() {
 
 case "$PHASE" in
   prepare)
+    # R115: the S3 START-GATE — while an S3 power-clean cycle is in flight
+    # (the s3-hold stamp), WAIT (bounded 45s) for it to finish so the VM
+    # never starts on a mid-clean card. The cycle takes ~20s end-to-end
+    # (most of it with the host ASLEEP — nothing can start then); this gate
+    # covers the pre-suspend window + the post-wake health check. A stale
+    # hold (older than 120s — a crashed worker) is ignored; a FAIL verdict
+    # clears the hold and the R96 dead-GPU fallback handles a dead card.
+    if [[ -r /var/lib/vfio-dynamic/s3-hold ]]; then
+      _s3h_ts="$(cat /var/lib/vfio-dynamic/s3-hold 2>/dev/null || true)"
+      if [[ "$_s3h_ts" =~ ^[0-9]+$ ]]; then
+        _s3h_age=$(( $(date +%s) - _s3h_ts ))
+      else
+        _s3h_age=999
+      fi
+      if (( _s3h_age < 120 )); then
+        hook_log "action=s3-startgate domain=$DOMAIN (an S3 power-clean is in flight; waiting up to 45s)"
+        _s3h_w=0
+        while [[ -r /var/lib/vfio-dynamic/s3-hold ]] && (( _s3h_w < 45 )); do
+          sleep 1
+          _s3h_w=$((_s3h_w+1))
+        done
+        hook_log "action=s3-startgate-done domain=$DOMAIN waited=${_s3h_w}s (hold cleared or timeout)"
+      else
+        hook_log "action=s3-startgate-stale domain=$DOMAIN (age=${_s3h_age}s > 120; ignoring)"
+      fi
+    fi
     # VM is about to start. Only bind if this VM has the guest GPU attached.
     # A non-zero exit from --bind-now is INTENTIONAL and will abort the VM start
     # cleanly (libvirt treats a non-zero qemu hook exit as a fatal error), so a
@@ -13371,7 +13461,12 @@ case "$PHASE" in
     # process); systemd-run --no-block owns the sleep/resume + health check.
     # The worker self-guards: another running VM, a 600s cooldown, and the
     # deep-sleep preflight (s2idle does not cut slot power).
-    if [[ "${VFIO_DYNAMIC_S3_RESET:-0}" == "1" ]] && [[ -x /usr/local/sbin/vfio-s3-reset-worker.sh ]]; then
+    # R115: gate to ACTUAL stops — the 'release' phase also fires at
+    # migration / managed-save ends where the VM did NOT stop (the R95
+    # forensics gate precedent) — never sleep the host for those. A FORCED
+    # shutdown (virsh destroy / reason=destroyed) IS a stopped end → the
+    # clean fires on forced stops too.
+    if [[ "$PHASE" == "stopped" && "${VFIO_DYNAMIC_S3_RESET:-0}" == "1" ]] && [[ -x /usr/local/sbin/vfio-s3-reset-worker.sh ]]; then
       if command -v systemd-run >/dev/null 2>&1; then
         hook_log "action=s3-reset-armed domain=$DOMAIN (detached S3 worker)"
         systemd-run --no-block --unit="vfio-s3-reset-$(date +%s)" /usr/local/sbin/vfio-s3-reset-worker.sh >/dev/null 2>&1 || true
@@ -14833,6 +14928,22 @@ _card_clean_for_next_attach() {
   (( DRY_RUN )) && return 0
   [[ -n "${GUEST_GPU_BDF:-}" ]] || return 0
   [[ "$(bdf_driver_name "${GUEST_GPU_BDF}" 2>/dev/null || true)" == "vfio-pci" ]] || return 0
+  # R111: SAFETY GUARD — on a BOOT VGA guest GPU (this host: 0e:00.0
+  # boot_vga=1, the host desktop runs on the other card), re-driving the
+  # card with amdgpu mid-session re-arms the vgaarb/compositor crash
+  # class (the live report: "i already done that amd gpu crashed" — the
+  # user tried VFIO_DYNAMIC_REBIND_HOST=1 and amdgpu crashed; the same
+  # reason the conf warns that path is only for cards that never hit the
+  # reset bug). On Boot VGA the ONLY safe clean is POWER (the S3 cycle);
+  # skip the rebind and say so.
+  if [[ -r "/sys/bus/pci/devices/${GUEST_GPU_BDF}/boot_vga" ]] \
+    && [[ "$(cat "/sys/bus/pci/devices/${GUEST_GPU_BDF}/boot_vga" 2>/dev/null | tr -d '[:space:]')" == "1" ]]; then
+    note "  '$_cdom': the card is Boot VGA — the amdgpu-rebind clean is UNSAFE here (it re-drives the"
+    note "        card under the running desktop; the amdgpu-crash class). The safe clean on this host"
+    note "        is the S3 cycle: sudo $SCRIPT_NAME --s3-test (then --s3-reset-on after 5/5 passes)."
+    command -v logger >/dev/null 2>&1 && logger -t vfio-dynamic -- "card-clean skipped domain=$_cdom reason=boot-vga (amdgpu rebind unsafe; use the S3 cycle)" 2>/dev/null || true
+    return 0
+  fi
   note "  '$_cdom': the card is parked on vfio-pci — rebinding to amdgpu so the next VM start attaches a CLEAN card."
   if printf '%s\n' "${GUEST_GPU_BDF}" >/sys/bus/pci/drivers/vfio-pci/unbind 2>/dev/null; then
     sleep 1
@@ -15088,6 +15199,13 @@ wr_log()  { command -v logger >/dev/null 2>&1 && logger -t vfio-dynamic -- "s3re
 wr_note() { [[ "$MANUAL" == "manual" ]] && printf 's3reset: %s\n' "$*" >&2; return 0; }
 wr_die()  { wr_log "ABORT: $*"; wr_note "ABORT: $*"; exit 1; }
 
+# R115: the START-GATE hold — while this file exists, the hook's prepare
+# phase waits (bounded) before binding, so a rapid restart can never race
+# the power-clean. The trap clears it on EVERY exit path (pass, fail,
+# abort); the hook also ignores holds older than 120s (a crashed worker).
+trap 'rm -f "$STATE_DIR/s3-hold" 2>/dev/null || true' EXIT
+printf '%s\n' "$(date +%s)" >"$STATE_DIR/s3-hold" 2>/dev/null || true
+
 # 1. Settle: let libvirt finish the stop job + the release path run first.
 sleep 3
 
@@ -15095,6 +15213,14 @@ sleep 3
 if command -v virsh >/dev/null 2>&1; then
   _running="$(timeout 10 virsh -c qemu:///system list --state-running --name 2>/dev/null || true)"
   [[ -z "$_running" ]] || wr_die "another VM is running ($_running) — not sleeping the host"
+fi
+# 2b. R113: skip while a MAINTENANCE session is active — the card is
+# deliberately untouched (on amdgpu) for the whole session, so an S3 cycle
+# adds a host sleep for nothing and could disrupt the maintenance desktop
+# work (the tray toggle also refuses — this is defense in depth).
+if ls "$STATE_DIR"/maintenance-mode.* >/dev/null 2>&1; then
+  wr_log "skipping: a maintenance session is active (the card is deliberately untouched on amdgpu)"
+  exit 0
 fi
 
 # 3. Cooldown: one VM stop = at most one S3 cycle (600s, like the autoheal).
@@ -15215,6 +15341,18 @@ s3_reset_toggle() {
   local _req="$1"
   case "$_req" in on|off) ;; *) die "s3_reset_toggle: invalid request '$_req' (expected on|off)" ;; esac
   readable_file "$CONF_FILE" || die "Missing $CONF_FILE. Run --install-dynamic-binding first."
+  # R114: the S3 cycle needs DYNAMIC binding — the worker fires from the
+  # dynamic hook's stopped phase; early binding has no hook (and its
+  # installer sweeps the worker), so enabling there is a silent no-op.
+  # OFF stays allowed so a stale key can always be cleared.
+  local _s3_mode
+  _s3_mode="$(awk -F= '/^VFIO_BINDING_MODE=/{v=$2; gsub(/"/,"",v); print tolower(v); exit}' "$CONF_FILE" 2>/dev/null || true)"
+  if [[ "$_req" == "on" && "${_s3_mode:-early}" != "dynamic" ]]; then
+    note "REFUSE: the S3 reset cycle needs DYNAMIC binding (mode=${_s3_mode:-early}) — the worker"
+    note "      fires from the dynamic libvirt hook's stopped phase; early binding has no hook."
+    note "      Switch first: sudo $SCRIPT_NAME --install-dynamic-binding (or menu option 2)."
+    return 1
+  fi
   if [[ "$_req" == "on" ]]; then
     say
     hdr "Enable the S3 reset cycle (after each guest-GPU VM stop)"
@@ -16538,6 +16676,112 @@ def do_maintenance():
     else:
         notify("VFIO maintenance", "Failed (rc=%s). Check: pkexec / polkit / journalctl." % rc, "critical")
 
+def s3_enabled():
+    # R112: True when VFIO_DYNAMIC_S3_RESET="1" in the world-readable conf.
+    try:
+        with open(CONF_FILE) as f:
+            return 'VFIO_DYNAMIC_S3_RESET="1"' in f.read()
+    except Exception:
+        return False
+
+def binding_dynamic():
+    # R114: True when VFIO_BINDING_MODE="dynamic" (the S3 cycle needs the
+    # dynamic hook; early binding would make it a silent no-op).
+    try:
+        with open(CONF_FILE) as f:
+            return 'VFIO_BINDING_MODE="dynamic"' in f.read()
+    except Exception:
+        return False
+
+def do_s3_toggle():
+    # R112: the state-aware S3 toggle (the maintenance pattern). Enable runs
+    # --s3-reset-on — the 5/5 gate refuses unless 5 consecutive passing
+    # --s3-test cycles are recorded, and that refusal is surfaced as its own
+    # notification with the protocol spelled out (rc=1 + state unchanged).
+    # R113: REFUSE while a maintenance session is active (the do_toggle
+    # refusal pattern — a toggle mid-session fights the remembered state,
+    # and the worker skips maintenance sessions anyway).
+    if maintenance_active():
+        notify("VFIO S3",
+               "Maintenance mode is active — the S3 cycle is paused for the session "
+               "(the card is deliberately untouched). Leave maintenance mode first.", "critical")
+        _log("do_s3_toggle refused: maintenance active")
+        return
+    # R114: the S3 cycle needs DYNAMIC binding (the worker fires from the
+    # dynamic hook; early binding would silently never fire).
+    if not binding_dynamic():
+        notify("VFIO S3",
+               "The S3 reset cycle needs DYNAMIC binding — the worker fires from the "
+               "dynamic libvirt hook's stopped phase; early binding has no hook. "
+               "Switch first: sudo vfio --install-dynamic-binding", "critical")
+        _log("do_s3_toggle refused: not dynamic binding")
+        return
+    _log("do_s3_toggle entry enabled=%s" % s3_enabled())
+    on = s3_enabled()
+    if on:
+        ok = confirm("VFIO S3 reset cycle",
+                     "Disable the automatic S3 reset cycle?\n\n"
+                     "After each guest-GPU VM stop the host will no longer\n"
+                     "suspend-to-RAM to power-clean the card.")
+    else:
+        ok = confirm("VFIO S3 reset cycle",
+                     "Enable the automatic S3 reset cycle?\n\n"
+                     "After each guest-GPU VM stop the host SUSPENDS TO RAM ~10s\n"
+                     "and wakes — real S3 cuts slot power, the only reset that wipes\n"
+                     "the card's surviving firmware state, so the next start attaches\n"
+                     "a CLEAN card.\n\n"
+                     "Works WITH hotplug (both modes): it power-cleans the card after every\n"
+                     "VM stop — the hotplug toggle and this are complementary, not either/or.\n\n"
+                     "REQUIRES the 5/5 manual protocol first: run 'S3 test one cycle'\n"
+                     "(or sudo vfio --s3-test) after 5 full use-and-shutdown cycles —\n"
+                     "all must PASS. THE WHOLE HOST SLEEPS ~10s per VM stop.")
+    _log("do_s3_toggle confirm=%s" % ok)
+    if not ok:
+        notify("VFIO S3", "Cancelled.")
+        return
+    flag = "--s3-reset-off" if on else "--s3-reset-on"
+    try:
+        _log("do_s3_toggle launching pkexec vfio %s" % flag)
+        rc = subprocess.call(["pkexec", VFIO_BIN, flag])
+        _log("do_s3_toggle pkexec rc=%s" % rc)
+    except Exception as e:
+        notify("VFIO S3", "Failed to launch pkexec: %s" % e, "critical")
+        return
+    now = s3_enabled()
+    if now != on:
+        notify("VFIO S3", "The S3 reset cycle is now %s." % ("ON — the host power-cleans the card after every VM stop" if now else "OFF"))
+    elif rc == 0:
+        notify("VFIO S3", "Ran but the state did not change. Check: journalctl -t vfio-dynamic (s3reset).", "critical")
+    else:
+        notify("VFIO S3",
+               "Refused (rc=%s) — the 5/5 manual protocol gate: run 5 passing\n"
+               "'S3 test one cycle' runs first (a FAIL resets the streak)." % rc, "critical")
+
+def do_s3_test():
+    # R112: ONE manual S3 cycle from the tray — the strong confirm says the
+    # host sleeps NOW; PASS/FAIL is notified and recorded toward the 5/5.
+    _log("do_s3_test entry")
+    ok = confirm("VFIO S3 test — one cycle",
+                 "Run ONE S3 cycle now?\n\n"
+                 "THE WHOLE HOST SLEEPS ~10s NOW, then wakes and probes the card.\n"
+                 "PASS/FAIL is recorded toward the 5/5 gate for --s3-reset-on.\n"
+                 "Save your work first.")
+    _log("do_s3_test confirm=%s" % ok)
+    if not ok:
+        notify("VFIO S3", "Cancelled.")
+        return
+    try:
+        _log("do_s3_test launching pkexec vfio --s3-test")
+        rc = subprocess.call(["pkexec", VFIO_BIN, "--s3-test"])
+        _log("do_s3_test pkexec rc=%s" % rc)
+    except Exception as e:
+        notify("VFIO S3", "Failed to launch pkexec: %s" % e, "critical")
+        return
+    if rc == 0:
+        notify("VFIO S3", "PASS — the card is alive after the S3 cycle. Check the streak: vfio --s3-reset-on says how many of 5.")
+    else:
+        notify("VFIO S3", "FAIL (rc=%s) — the card did not answer after the cycle; see journalctl -t vfio-dynamic (s3reset)." % rc, "critical")
+
 def show_status():
     try:
         out = subprocess.check_output([VFIO_BIN, "--live-attach-status"],
@@ -16645,6 +16889,8 @@ def main():
     toggle_act = menu.addAction("Toggle hotplug")
     status_act = menu.addAction("Status…")
     maint_act = menu.addAction("Maintenance mode…")
+    s3_act = menu.addAction("S3 reset cycle (currently OFF)")
+    s3_test_act = menu.addAction("S3 test one cycle…")
     # R45: ReBAR banner — a red-style warning menu item, visible ONLY when the
     # guest GPU is AMD + amdgpu.rebar=0 is missing from the kernel cmdline (the
     # AMD display will go black). Clicking it pops a zenity info dialog naming
@@ -16659,6 +16905,8 @@ def main():
     #   pkill -f 'python3 /usr/local/bin/vfio-hotplug-tray'
     status_act.triggered.connect(show_status)
     maint_act.triggered.connect(do_maintenance)
+    s3_act.triggered.connect(do_s3_toggle)
+    s3_test_act.triggered.connect(do_s3_test)
     toggle_act.triggered.connect(do_toggle)
     # Make the icon itself clickable: left-click (Trigger) toggles the hotplug
     # (do_toggle() pops a zenity --question confirmation first, so a stray click
@@ -16728,6 +16976,11 @@ def main():
             tray.setToolTip(tray.toolTip() + "\n⚠ ReBAR ON — AMD display will go black (add amdgpu.rebar=0)")
         toggle_act.setText("Toggle hotplug (currently %s)" % m.upper())
         maint_act.setText("Maintenance mode (currently %s)" % ("ON" if maintenance_active() else "OFF"))
+        s3_act.setText("S3 reset cycle (currently %s)" % ("ON" if s3_enabled() else "OFF"))
+        # R113: the tooltip tells the WHOLE story (hotplug + maintenance + S3)
+        # so the two toggles can never be confused.
+        if s3_enabled():
+            tray.setToolTip(tray.toolTip() + "\nS3 power-clean: ON (the card is power-cleaned after every VM stop — works with hotplug)")
     tray.setContextMenu(menu)
     refresh()
     timer = QtCore.QTimer()
@@ -16792,6 +17045,54 @@ POLEOF
 </policyconfig>
 MAINTPOLEOF
     say "Installed polkit policy: $LIVE_ATTACH_MAINT_POLKIT (action: $LIVE_ATTACH_MAINT_POLKIT_ACTION)"
+  fi
+
+  # R112: the tray's S3 actions — one policy file, three argv1-scoped
+  # actions (the established pattern).
+  if [[ -d /usr/share/polkit-1/actions ]]; then
+    write_file_atomic "$S3_POLKIT" 0644 "root:root" <<S3POLEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD polkit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <action id="dev.vfio.s3-reset-on">
+    <description>Enable the VFIO S3 reset cycle</description>
+    <message>Authentication is required to enable the automatic S3 reset cycle (the host suspends-to-RAM ~10s after each guest-GPU VM stop to power-clean the card)</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/bin/vfio</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--s3-reset-on</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+  <action id="dev.vfio.s3-reset-off">
+    <description>Disable the VFIO S3 reset cycle</description>
+    <message>Authentication is required to disable the VFIO S3 reset cycle</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/bin/vfio</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--s3-reset-off</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+  <action id="dev.vfio.s3-test">
+    <description>Run one VFIO S3 test cycle</description>
+    <message>Authentication is required to run one S3 test cycle (the host sleeps ~10s now, then the card is probed)</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/bin/vfio</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--s3-test</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>
+S3POLEOF
+    say "Installed polkit policy: $S3_POLKIT (3 actions: s3-reset-on/off/test)"
   fi
 
   # 3. Per-user autostart desktop file so the tray launches on Plasma login.
@@ -17702,6 +18003,13 @@ remove_live_attach() {
   # the worker + its state files (the uninstaller rule).
   rm -f "$S3_RESET_WORKER" 2>/dev/null || true
   rm -f "${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic}/s3-reset-last.ts" "${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic}/s3-test-pass.log" 2>/dev/null || true
+  # R114: reset the conf key too — a swept worker with the key still ON is
+  # a stale silent-no-op state (early binding has no hook to fire it).
+  # Guarded so this stays safe even when the conf is already gone.
+  if readable_file "$CONF_FILE" && grep -Eq '^VFIO_DYNAMIC_S3_RESET="1"' "$CONF_FILE" 2>/dev/null; then
+    rewrite_conf_key "VFIO_DYNAMIC_S3_RESET" "0" 2>/dev/null || true
+    note "Reset VFIO_DYNAMIC_S3_RESET=0 (the worker is gone — no stale-ON)."
+  fi
   # Source the conf so profile_apply_mode/profile_recognize can read
   # GUEST_GPU_BDF / GUEST_AUDIO_BDFS_CSV (best-effort: if the conf is gone,
   # skip the per-VM restore and just delete artifacts).

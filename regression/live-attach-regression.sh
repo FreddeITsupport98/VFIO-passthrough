@@ -2997,6 +2997,83 @@ assert_contains_file \
   "R110 the toggle documents the both-directions safety" \
   'the helper binds from amdgpu (the proven-surviving path)' \
   "$VFIO_SCRIPT"
+# --- R111: the Boot VGA guard on the card-survival clean ---
+assert_contains_file \
+  "R111 the clean guards on boot_vga before any rebind" \
+  '/sys/bus/pci/devices/${GUEST_GPU_BDF}/boot_vga' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R111 the Boot VGA skip is journaled with the reason" \
+  'card-clean skipped domain=$_cdom reason=boot-vga' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R111 the skip points at the S3 cycle (the only safe clean on a Boot VGA host)" \
+  'The safe clean on this host' \
+  "$VFIO_SCRIPT"
+# --- R112: the S3 reset cycle in the tray ---
+assert_contains_file \
+  "R112 the tray S3 state reader is defined" \
+  'def s3_enabled():' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R112 the tray S3 toggle entry exists" \
+  'menu.addAction("S3 reset cycle (currently OFF)")' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R112 the tray S3 test entry exists" \
+  'menu.addAction("S3 test one cycle…")' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R112 the tray S3 toggle surfaces the 5/5 refusal as its own notification" \
+  "Refused (rc=%s) — the 5/5 manual protocol gate" \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R112 the tray S3 polkit file is installed (3 argv1-scoped actions)" \
+  'write_file_atomic "$S3_POLKIT" 0644 "root:root" <<S3POLEOF' \
+  "$VFIO_SCRIPT"
+# --- R113: the S3 cycle is conflict-aware with hotplug + maintenance ---
+assert_contains_file \
+  "R113 the tray S3 toggle refuses during a maintenance session" \
+  'do_s3_toggle refused: maintenance active' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R113 the enable dialog says it works WITH hotplug (complementary)" \
+  'the hotplug toggle and this are complementary, not either/or' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R113 the tooltip appends the S3 state when ON" \
+  'S3 power-clean: ON (the card is power-cleaned after every VM stop' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R113 the S3 worker skips maintenance sessions (defense in depth)" \
+  'skipping: a maintenance session is active' \
+  "$VFIO_SCRIPT"
+# --- R114: the S3 toggle is dynamic-only (no silent no-op) ---
+assert_contains_file \
+  "R114 the CLI refuses --s3-reset-on outside dynamic binding" \
+  'REFUSE: the S3 reset cycle needs DYNAMIC binding' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R114 the worker sweep resets the conf key (no stale-ON)" \
+  'Reset VFIO_DYNAMIC_S3_RESET=0 (the worker is gone' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R114 the tray toggle checks the binding mode before pkexec" \
+  'do_s3_toggle refused: not dynamic binding' \
+  "$VFIO_SCRIPT"
+# --- R115: the S3 start-gate + the phase gate ---
+assert_contains_file \
+  "R115 the hook waits (bounded) while an S3 clean is in flight" \
+  'action=s3-startgate domain=$DOMAIN (an S3 power-clean is in flight; waiting up to 45s)' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R115 the worker holds via a trap-cleared stamp" \
+  'rm -f "$STATE_DIR/s3-hold" 2>/dev/null || true' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R115 the trigger is phase-gated to actual stops" \
+  'if [[ "$PHASE" == "stopped" && "${VFIO_DYNAMIC_S3_RESET:-0}" == "1" ]]' \
+  "$VFIO_SCRIPT"
 assert_contains_text \
   "R107 the tray menu keeps its real actions (Toggle hotplug)" \
   'menu.addAction("Toggle hotplug")' \

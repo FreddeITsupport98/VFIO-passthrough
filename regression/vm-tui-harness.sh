@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vm-tui-harness.sh — the consolidated R82-R110 validation suite for the
+# vm-tui-harness.sh — the consolidated R82-R111 validation suite for the
 # built-in VM manager, the Looking Glass integration, and the debug
 # windows (relocated into the repo at R95 after /tmp wiped the scratch
 # harness TWICE in one arc; the scratch dir is now a per-run mktemp).
@@ -71,6 +71,8 @@
 #      re-clean) + the video-remember <video>-block anchor fix.
 #   35. (R110) the shared card-survival clean also fires on the hotplug
 #      toggle (the off-session dirty-card hot-attach death).
+#   36. (R111) the Boot VGA guard — the amdgpu-rebind clean skips and
+#      points at S3 on a Boot VGA guest GPU (the live amdgpu crash).
 # Scratch: a per-run mktemp dir (cleaned on exit); zero host side effects.
 set -uo pipefail
 
@@ -1195,6 +1197,15 @@ else
 fi
 ck_grep "35c the toggle documents the dirty-card rationale" 'a toggle after a guest-used session' "$REPO/vfio.sh"
 ck_grep "35d the clean is a no-op when the card is already on amdgpu" 'a no-op when the card is already on amdgpu' "$REPO/vfio.sh"
+
+# 36 (R111): the Boot VGA SAFETY GUARD — the live report: the user tried
+# REBIND_HOST=1 and amdgpu CRASHED. On a Boot VGA guest GPU (this host:
+# 0e:00.0 boot_vga=1, the desktop on the other card), re-driving the card
+# with amdgpu mid-session re-arms the vgaarb/compositor crash class. The
+# shared clean now skips the rebind on Boot VGA and points at the S3 cycle.
+ck_grep "36a the clean guards on boot_vga" '/sys/bus/pci/devices/${GUEST_GPU_BDF}/boot_vga' "$REPO/vfio.sh"
+ck_grep "36b the Boot VGA skip is journaled with the reason" 'card-clean skipped domain=$_cdom reason=boot-vga' "$REPO/vfio.sh"
+ck_grep "36c the skip points at the S3 cycle (the only safe clean here)" 'The safe clean on this host' "$REPO/vfio.sh"
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"

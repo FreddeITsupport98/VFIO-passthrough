@@ -2971,6 +2971,19 @@ assert_contains_file \
   "R108 the already-active install re-run regenerates the tray" \
   'install_live_attach_tray || note "WARN: tray regeneration incomplete' \
   "$VFIO_SCRIPT"
+# --- R109: the maintenance-leave card-survival guarantee + the remember fix ---
+assert_contains_file \
+  "R109 the video-remember anchors to the <video> block (the e1000e fix)" \
+  "/<video>/{inv=1} inv{print}" \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R109 the revert rebounds a parked card to amdgpu (the survival guarantee)" \
+  'rebinding to amdgpu so the next VM start attaches a CLEAN card' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R109 the card clean-up is journal-logged" \
+  'maintenance: card-cleaned domain=$_dom' \
+  "$VFIO_SCRIPT"
 assert_contains_text \
   "R107 the tray menu keeps its real actions (Toggle hotplug)" \
   'menu.addAction("Toggle hotplug")' \

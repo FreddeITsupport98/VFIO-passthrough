@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vm-tui-harness.sh — the consolidated R82-R108 validation suite for the
+# vm-tui-harness.sh — the consolidated R82-R109 validation suite for the
 # built-in VM manager, the Looking Glass integration, and the debug
 # windows (relocated into the repo at R95 after /tmp wiped the scratch
 # harness TWICE in one arc; the scratch dir is now a per-run mktemp).
@@ -67,6 +67,8 @@
 #      applet passes a python parse check.
 #   33. (R108) maintenance mode truly keeps the GPU away (hook guard +
 #      helper self-abort + the tray maintenance state).
+#   34. (R109) the maintenance-leave card-survival guarantee (amdgpu
+#      re-clean) + the video-remember <video>-block anchor fix.
 # Scratch: a per-run mktemp dir (cleaned on exit); zero host side effects.
 set -uo pipefail
 
@@ -1165,6 +1167,17 @@ ck_grep "33c the tray shows the maintenance state first" 'MAINTENANCE (GPU away 
 ck_grep "33d the tray refuses a hotplug toggle during maintenance" 'Leave maintenance mode first (menu: Maintenance mode…)' "$REPO/vfio.sh"
 ck_grep "33e the already-active install re-run regenerates the tray" 'install_live_attach_tray || note "WARN: tray regeneration incomplete' "$REPO/vfio.sh"
 ck_grep "33f the tray has a maintenance color" '_BLUE = "#0074d9"' "$REPO/vfio.sh"
+
+# 34 (R109): the maintenance-leave CARD-SURVIVAL guarantee — the log dive
+# (boots -3..0) found the death: the pre-R108 session left the card parked
+# on vfio-pci with guest-used state, and the start after leaving maintenance
+# was a cold attach on that dirty card. The revert now rebounds a parked
+# card to amdgpu (the driver re-initializes it = a clean next attach), and
+# the video-remember extraction is anchored to the <video> BLOCK (the old
+# first-<model> grep grabbed the NIC's model — remembered_video=e1000e).
+ck_grep "34a the video-remember anchors to the <video> block (the e1000e fix)" "/<video>/{inv=1} inv{print}" "$REPO/vfio.sh"
+ck_grep "34b the revert rebounds a parked card to amdgpu (survival guarantee)" 'rebinding to amdgpu so the next VM start attaches a CLEAN card' "$REPO/vfio.sh"
+ck_grep "34c the card clean-up is journal-logged" 'maintenance: card-cleaned domain=$_dom' "$REPO/vfio.sh"
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R108 — bumped on every change; the full history is in changelog.md.
+# Revision: R109 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -934,7 +934,25 @@ SCRIPT_NAME="$(basename "$0")"
 # (GPU away — no hot-attach this session)" tooltip instead of the misleading
 # "hotplug ON" — and do_toggle REFUSES while maintenance is active (a toggle
 # would fight the remembered state and re-arm the suppressed hot-attach).
-SCRIPT_REVISION="R108"
+# R109 (the live report: "look into older loogs recent reboots i want
+# maitance mode to make the card survive when i disable it card dies
+# instant att vm start" — the log dive, boots -3..0): the death was the
+# pre-R108 maintenance session's dirty state — the flawed session let the
+# helper hot-attach the card (20:44), the guest USED it, the release parked
+# it on vfio-pci with guest-used firmware state, and the start after leaving
+# maintenance (20:57) was a COLD attach on that dirty parked card:
+# vfio_bar_restore loop -> "Device config space inaccessible" -> dead ->
+# the host reboot; the post-reboot start then bound FROM amdgpu (the clean
+# first-attach) and SURVIVED. Two fixes: (1) the REVERT now rebounds the
+# card to amdgpu whenever it finds it parked on vfio-pci (the "let a driver
+# clean up" pattern — amdgpu re-initializes the card, so the next VM start
+# is the known-good clean first-attach; a no-op in the normal R108 flow
+# where the card never leaves amdgpu); (2) the REMEMBER logic anchored its
+# video-model extraction to the <video> BLOCK — the old first-<model>-in-
+# the-XML grep grabbed the NIC's interface model (the dive caught
+# remembered_video=e1000e, an Intel NIC model; the restore only stayed
+# correct because the unknown-value fallback maps to 'none').
+SCRIPT_REVISION="R109"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -14801,9 +14819,16 @@ _maintenance_enable_vm() {
     note "        Run: sudo $SCRIPT_NAME --install-live-attach (VM shut off, GPU in its XML) first."
     return 1
   fi
-  _model_type="$(grep -o "<model type='[^']*'" <<<"$_xml" | head -1 | cut -d"'" -f2 || true)"
+  # R109: anchor the video-model extraction to the <video> BLOCK — the old
+  # first-<model>-in-the-XML grep grabbed the NIC's interface model (the
+  # log dive caught remembered_video=e1000e, an Intel NIC model, instead of
+  # the video model; the restore only stayed correct because the
+  # unknown-value fallback maps to 'none').
+  local _vblock
+  _vblock="$(printf '%s' "$_xml" | awk '/<video>/{inv=1} inv{print} /<\/video>/{inv=0}' 2>/dev/null || true)"
+  _model_type="$(grep -o "type='[^']*'" <<<"$_vblock" 2>/dev/null | head -1 | cut -d"'" -f2 || true)"
   [[ -n "$_model_type" ]] || _model_type="none"
-  _model_attrs="$(grep -o "<model type='[^']*'[^>]*" <<<"$_xml" | head -1 | sed "s/^<model type='[^']*'//" | grep -o "[a-z]*='[^']*'" | tr '\n' ';' || true)"
+  _model_attrs="$(grep -o "<model[^>]*" <<<"$_vblock" 2>/dev/null | head -1 | grep -o "[a-z]*='[^']*'" | tr '\n' ';' || true)"
   mkdir -p "$(dirname "$_flag")" 2>/dev/null || true
   if ! printf 'mode=%s\nvideo_model=%s\nvideo_attrs=%s\nstarted=%s\n' "$_rec" "$_model_type" "${_model_attrs:-}" "$(date -Is 2>/dev/null || echo unknown)" >"$_flag" 2>/dev/null; then
     note "  '$_dom': cannot write the remember flag ($_flag); NOT changing anything."
@@ -14905,6 +14930,35 @@ _maintenance_revert_vm() {
   rm -f "$_flag" 2>/dev/null || true
   command -v logger >/dev/null 2>&1 && logger -t vfio-dynamic -- "maintenance: off domain=$_dom restored_mode=$_rmode restored_video=$_vtype" 2>/dev/null || true
   say "  ✔ '$_dom': maintenance OFF — restored (mode=$_rmode video=$_vtype)"
+  #
+  # R109: the CARD-SURVIVAL GUARANTEE (the live report: "card dies instant
+  # at vm start" right after leaving maintenance). The log dive found the
+  # death was a COLD attach on a card parked on vfio-pci with GUEST-USED
+  # state (the pre-R108 maintenance session had hot-attached it). With R108
+  # the card stays on amdgpu for the whole session and this block is a
+  # no-op — but if the card is parked on vfio-pci right now (a messy
+  # transition, a mid-session toggle, or a pre-R108 session), rebind it to
+  # amdgpu so the driver re-initializes it: the next VM start then attaches
+  # a CLEAN card (the known-good first-attach-from-amdgpu path — proven in
+  # the same dive: the post-reboot start bound from amdgpu and SURVIVED).
+  if (( ! DRY_RUN )) && [[ -n "${GUEST_GPU_BDF:-}" ]] \
+    && [[ "$(bdf_driver_name "${GUEST_GPU_BDF}" 2>/dev/null || true)" == "vfio-pci" ]]; then
+    note "  '$_dom': the card is parked on vfio-pci — rebinding to amdgpu so the next VM start attaches a CLEAN card."
+    if printf '%s\n' "${GUEST_GPU_BDF}" >/sys/bus/pci/drivers/vfio-pci/unbind 2>/dev/null; then
+      sleep 1
+      printf '%s\n' "${GUEST_GPU_BDF}" >/sys/bus/pci/drivers/amdgpu/bind 2>/dev/null || true
+      sleep 2
+      if [[ "$(bdf_driver_name "${GUEST_GPU_BDF}" 2>/dev/null || true)" == "amdgpu" ]] \
+        && [[ -r "/sys/bus/pci/devices/${GUEST_GPU_BDF}/vendor" ]]; then
+        say "  ✔ Card rebound to amdgpu (the driver re-initializes it = clean state; the next VM start is a safe first-attach)."
+        command -v logger >/dev/null 2>&1 && logger -t vfio-dynamic -- "maintenance: card-cleaned domain=$_dom rebound=amdgpu (survival guarantee)" 2>/dev/null || true
+      else
+        note "  WARN: could not rebind the card to amdgpu ($(bdf_driver_name "${GUEST_GPU_BDF}" 2>/dev/null || echo unknown)) — it stays parked; a rapid next start may hit the reset bug."
+      fi
+    else
+      note "  WARN: could not unbind the card from vfio-pci — it stays parked; a rapid next start may hit the reset bug."
+    fi
+  fi
   return 0
 }
 

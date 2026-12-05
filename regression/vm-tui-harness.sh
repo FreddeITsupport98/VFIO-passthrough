@@ -1033,13 +1033,21 @@ ck_grep "28q the sequence fires: RTC alarm then systemd suspend" "systemctl-args
 ck_grep "28r the alarm is RTC-only (mode no)" "rtcwake-args: -m no -s 10" "$H/out/s3-calls"
 ck_grep "28s the live card PASSES the post-resume health check (recorded)" "PASS vendor=" "$H/out/s3state/s3-test-pass.log"
 _n_s3="$(grep -c "rtcwake-args" "$H/out/s3-calls" 2>/dev/null || echo 0)"
+_rc2=0
 R82_H="$H" VFIO_DYNAMIC_DIR="$H/out/s3state" PATH="$H/s3bin:/usr/bin:/bin" \
-  bash "$H/s3worker.sh" manual >/dev/null 2>&1 || true
+  bash "$H/s3worker.sh" manual >/dev/null 2>&1 || _rc2=$?
 _n_s3b="$(grep -c "rtcwake-args" "$H/out/s3-calls" 2>/dev/null || echo 0)"
 if [[ "$_n_s3" == "$_n_s3b" ]]; then
   printf 'PASS: 28t the 600s cooldown blocks a second cycle\n'; PASS=$((PASS+1))
 else
   printf 'FAIL: 28t the second run cycled again (%s -> %s)\n' "$_n_s3" "$_n_s3b" >&2; FAIL=$((FAIL+1)); FAILED+=("28t s3 cooldown")
+fi
+# 28v (R121): the too-soon MANUAL re-run exits 3 (the SKIPPED class) — a
+# deliberate test that did NOT run can never be reported as a PASS.
+if [[ "$_rc2" == "3" ]]; then
+  printf 'PASS: 28v the manual cooldown skip exits 3 (the SKIPPED class, never a false PASS)\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 28v the manual cooldown skip exited %s (wanted 3)\n' "$_rc2" >&2; FAIL=$((FAIL+1)); FAILED+=("28v s3 skip class")
 fi
 
 # 28u (R119): with logind answering CanSuspend=no the worker must ABORT

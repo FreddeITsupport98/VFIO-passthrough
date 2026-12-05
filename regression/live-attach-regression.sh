@@ -3084,8 +3084,8 @@ assert_contains_file \
   'S3 reset cycle (currently OFF%s' \
   "$VFIO_SCRIPT"
 assert_contains_file \
-  "R116 the test PASS notification carries the streak" \
-  'Streak: %s/5 (5 consecutive passes unlock the automatic cycle)' \
+  "R116 the test PASS notification carries the streak (R121 lockstep: the state-aware instruction form)" \
+  'Streak: %s/5 — do it %d more time(s)' \
   "$VFIO_SCRIPT"
 assert_contains_file \
   "R116 the toggle refusal carries the streak" \
@@ -3178,6 +3178,31 @@ assert_contains_file \
 assert_contains_file \
   "R120 the success message names the ACTUAL user (the single-quoted slip lock)" \
   "Launched vfio-hotplug-tray for '\$_user' (fresh instance running the latest code" \
+  "$VFIO_SCRIPT"
+# --- R121: the state-aware S3 popups + the honest SKIPPED class ---
+assert_contains_file \
+  "R121 the tray 5/5 popup announces COMPLETE with the enable step" \
+  '5/5 COMPLETE: enable the automatic S3 reset cycle now' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R121 the worker's manual cooldown skip exits 3 (never a false PASS)" \
+  'SKIPPED: the last cycle ran less than 10 minutes ago' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R121 the worker's manual maintenance skip exits 3" \
+  'SKIPPED: a maintenance session is active — no pass recorded' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R121 the CLI PASS line says how many more to do" \
+  'do it $(( 5 - _passes )) more time(s)' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R121 the CLI maps rc=3 to an honest SKIPPED verdict" \
+  'the cycle did NOT run (cooldown or an active maintenance session)' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R121 the tray maps rc=3 to SKIPPED (streak unchanged)" \
+  'The S3 cycle was SKIPPED — no pass recorded' \
   "$VFIO_SCRIPT"
 assert_contains_text \
   "R107 the tray menu keeps its real actions (Toggle hotplug)" \

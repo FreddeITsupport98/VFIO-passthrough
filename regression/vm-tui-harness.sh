@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vm-tui-harness.sh — the consolidated R82-R107 validation suite for the
+# vm-tui-harness.sh — the consolidated R82-R108 validation suite for the
 # built-in VM manager, the Looking Glass integration, and the debug
 # windows (relocated into the repo at R95 after /tmp wiped the scratch
 # harness TWICE in one arc; the scratch dir is now a per-run mktemp).
@@ -65,6 +65,8 @@
 #      fix; the no-unpinned-capture guard).
 #   32. (R107) the tray applet has no Quit entry + the whole generated
 #      applet passes a python parse check.
+#   33. (R108) maintenance mode truly keeps the GPU away (hook guard +
+#      helper self-abort + the tray maintenance state).
 # Scratch: a per-run mktemp dir (cleaned on exit); zero host side effects.
 set -uo pipefail
 
@@ -1151,6 +1153,18 @@ fi
 rm -f "${H}/tray.pyc" "$H/__pycache__" -r 2>/dev/null || true
 ck_grep "32c the tray menu keeps its real actions (Toggle hotplug)" 'menu.addAction("Toggle hotplug")' "$H/tray.py"
 ck_grep "32d the tray menu keeps its real actions (Maintenance mode)" 'menu.addAction("Maintenance mode…")' "$H/tray.py"
+
+# 33 (R108): the R101 maintenance flaw fixed — the hot-attach machinery was
+# never disarmed, so the helper still hot-attached the card during a
+# maintenance session (the live report). The hook now skips the helper, the
+# helper self-aborts (defense in depth), and the tray shows the maintenance
+# state instead of a misleading "hotplug ON".
+ck_grep "33a the hook SKIPS the helper while maintenance is active" 'action=maintenance-skip-helper domain=$DOMAIN' "$REPO/vfio.sh"
+ck_grep "33b the helper self-aborts in maintenance (defense in depth)" 'maintenance-skip: domain=%s is in maintenance mode' "$REPO/vfio.sh"
+ck_grep "33c the tray shows the maintenance state first" 'MAINTENANCE (GPU away — no hot-attach this session' "$REPO/vfio.sh"
+ck_grep "33d the tray refuses a hotplug toggle during maintenance" 'Leave maintenance mode first (menu: Maintenance mode…)' "$REPO/vfio.sh"
+ck_grep "33e the already-active install re-run regenerates the tray" 'install_live_attach_tray || note "WARN: tray regeneration incomplete' "$REPO/vfio.sh"
+ck_grep "33f the tray has a maintenance color" '_BLUE = "#0074d9"' "$REPO/vfio.sh"
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"

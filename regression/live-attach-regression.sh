@@ -2950,6 +2950,27 @@ if printf '%s\n' "$_tray_block" | grep -Fq 'addAction("Quit")'; then
 else
   printf 'PASS: R107 the tray has no Quit entry\n'
 fi
+# --- R108: maintenance mode truly keeps the GPU away (the R101 flaw fixed) ---
+assert_contains_file \
+  "R108 the hook SKIPS the hot-attach helper while maintenance is active" \
+  'action=maintenance-skip-helper domain=$DOMAIN (GPU stays away for the session)' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R108 the helper self-aborts in maintenance (defense in depth)" \
+  'maintenance-skip: domain=%s is in maintenance mode (GPU stays away; no bind, no attach)' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R108 the tray shows the maintenance state first (not a misleading hotplug ON)" \
+  'MAINTENANCE (GPU away — no hot-attach this session' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R108 the tray refuses a hotplug toggle during maintenance" \
+  'Leave maintenance mode first (menu: Maintenance mode…)' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R108 the already-active install re-run regenerates the tray" \
+  'install_live_attach_tray || note "WARN: tray regeneration incomplete' \
+  "$VFIO_SCRIPT"
 assert_contains_text \
   "R107 the tray menu keeps its real actions (Toggle hotplug)" \
   'menu.addAction("Toggle hotplug")' \

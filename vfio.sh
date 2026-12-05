@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R107 — bumped on every change; the full history is in changelog.md.
+# Revision: R108 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -919,7 +919,22 @@ SCRIPT_NAME="$(basename "$0")"
 # if ever genuinely needed: the installer itself (pkill + relaunch on
 # regenerate), or pkill -f 'python3 /usr/local/bin/vfio-hotplug-tray' —
 # the autostart entry brings it back at the next login either way.
-SCRIPT_REVISION="R107"
+# R108 (the live report: "if you see in loogs the tray says manteiunce is
+# on but i still se hotplug is on and get massage that hotplug is ready"):
+# the R101 maintenance mode had a REAL design flaw — it flipped the VM to
+# hotplug-on to strip the GPU from the XML, but never DISARMED the
+# hot-attach machinery: the hook still saw mode=on + the VM in the list at
+# boot and launched the live-attach helper, which hot-attached the RX card
+# once Windows was up and announced "hotplug is ready" — defeating the
+# whole point of maintenance (the card is supposed to stay AWAY). Fixed at
+# every layer: (1) the HOOK checks the maintenance flag FIRST and skips the
+# helper launch (action=maintenance-skip-helper); (2) the HELPER self-aborts
+# as defense in depth (a stale/manual launch logs + exits before binding);
+# (3) the TRAY shows the maintenance state FIRST — blue icon + "MAINTENANCE
+# (GPU away — no hot-attach this session)" tooltip instead of the misleading
+# "hotplug ON" — and do_toggle REFUSES while maintenance is active (a toggle
+# would fight the remembered state and re-arm the suppressed hot-attach).
+SCRIPT_REVISION="R108"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -13204,7 +13219,15 @@ case "$PHASE" in
       # fresh install where the strip is pending), launching the helper would
       # hot-plug a SECOND copy. Instead fall through to vm_uses_guest_gpu ->
       # bind-now (the GPU is present, so bind it normally; no double attach).
-      if grep -Fixq "$DOMAIN" /var/lib/vfio-dynamic/live-attach-vms 2>/dev/null \
+      # R108: MAINTENANCE MODE is checked FIRST — while this VM's maintenance
+      # flag exists the GPU must stay AWAY for the whole session (Windows
+      # updates / driver installs); NEVER launch the hot-attach helper (the
+      # live report: the helper still hot-attached the card during a
+      # maintenance session and announced "hotplug is ready").
+      if [[ -f "/var/lib/vfio-dynamic/maintenance-mode.$DOMAIN" ]]; then
+        hook_log "action=maintenance-skip-helper domain=$DOMAIN (GPU stays away for the session)"
+        say "vfio-libvirt-hook: VM '$DOMAIN' is in MAINTENANCE mode; the GPU hot-attach helper is SKIPPED (the card stays away)."
+      elif grep -Fixq "$DOMAIN" /var/lib/vfio-dynamic/live-attach-vms 2>/dev/null \
         && [[ "$_la_mode" == "on" ]] \
         && ! printf '%s' "$DOMAIN_XML" | vm_uses_guest_gpu; then
         _la_delay="${VFIO_DYNAMIC_LIVE_ATTACH_DELAY:-30}"
@@ -13397,6 +13420,15 @@ DOMAIN="${1:-}"
 DELAY="${2:-30}"
 CONF_FILE="/etc/vfio-gpu-passthrough.conf"
 BIND_SCRIPT="/usr/local/sbin/vfio-bind-selected-gpu.sh"
+# R108: defense in depth — NEVER hot-attach while this VM is in maintenance
+# mode. The hook already skips launching us (action=maintenance-skip-helper);
+# a stale or manually-launched instance must not attach either. The GPU
+# stays away for the whole maintenance session.
+if [[ -f "/var/lib/vfio-dynamic/maintenance-mode.$DOMAIN" ]]; then
+  printf '%s maintenance-skip: domain=%s is in maintenance mode (GPU stays away; no bind, no attach)\n' \
+    "$(date -Is 2>/dev/null || date)" "$DOMAIN" >>/var/log/vfio-live-attach.log 2>/dev/null || true
+  exit 0
+fi
 # R44: resolve the GPU/audio device fragments. Prefer the per-domain profile
 # fragment (profiles/<DOMAIN>/devices/*.xml); fall back to the legacy flat
 # path (a symlink to the active VM's fragment under R44, or the pre-R44
@@ -16326,6 +16358,16 @@ def confirm(title, text):
 
 def do_toggle():
     _log("do_toggle entry")
+    # R108: refuse while a maintenance session is active — a toggle would
+    # fight the remembered state and re-arm the hot-attach the maintenance
+    # flag just suppressed (the live report: the tray showed maintenance ON
+    # while a toggle/hotplug state misled the operator).
+    if maintenance_active():
+        notify("VFIO hotplug",
+               "Maintenance mode is active — the GPU stays away for the session. "
+               "Leave maintenance mode first (menu: Maintenance mode…).", "critical")
+        _log("do_toggle refused: maintenance active")
+        return
     # R44: use the RECOGNIZED mode (live XML is truth), not just the mode file.
     # --live-attach-toggle does its own per-VM recognition; the tray just calls
     # it, but the confirmation dialog shows the recognized state so the operator
@@ -16500,6 +16542,7 @@ def main():
     # so the glyph stays recognizable as a GPU but is clearly color-coded. Falls
     # back to a flat colored square if the base pixmap is null (no theme icon).
     _GREEN, _RED, _YELLOW = "#2ecc40", "#ff4136", "#ffdc00"
+    _BLUE = "#0074d9"  # R108: maintenance session (the GPU is deliberately away)
     def _status_icon(color):
         pm = _icon.pixmap(22, 22)
         if pm.isNull():
@@ -16562,7 +16605,15 @@ def main():
         g = st["gpu"]
         mf = st["mode_file"]
         mismatch = (m in ("on", "off") and mf in ("on", "off") and mf != m)
-        if g == "dead":
+        # R108: maintenance is displayed FIRST — the hotplug-on state under a
+        # maintenance session is EXPECTED (the flip is how the GPU is kept out
+        # of the XML), so show the maintenance state, not a misleading
+        # "hotplug ON" (the live report: "tray says manteiunce is on but i
+        # still se hotplug is on").
+        if maintenance_active():
+            tray.setToolTip("VFIO: MAINTENANCE (GPU away — no hot-attach this session; leave via the menu)")
+            tray.setIcon(_status_icon(_BLUE))
+        elif g == "dead":
             tray.setToolTip("VFIO hotplug: %s — GPU DEAD, needs host reboot" % m.upper())
             # Yellow icon = the GPU is dead/zombie (needs a host reboot); the
             # icon stays visible (the tray never exits on a dead card).
@@ -17107,6 +17158,12 @@ GAPYEOF
       install_live_attach_helper
       install_libvirt_hook
       install_bind_script
+      # R108: the already-active re-run regenerates the TRAY too — the same
+      # idempotent-overwrite rationale as the helper/hook/bind above (the
+      # only way tray code updates reach an already-active setup; observed
+      # live: the R107 no-Quit tray never reached the user because this path
+      # skipped it). Best-effort (PySide6 absent = the CLI still works).
+      install_live_attach_tray || note "WARN: tray regeneration incomplete (CLI toggles still work)."
       # R42: refresh the Looking Glass host-side defaults on a re-run too
       # (idempotent). R105: no explicit size — the effective size is resolved
       # inside (the user's shmem-size choice is respected).

@@ -3104,6 +3104,23 @@ assert_contains_file \
   "R117 a genuine cancel returns 1 (never masquerades as PASS)" \
   'non-interactive run — the confirm is skipped' \
   "$VFIO_SCRIPT"
+# --- R118: the masked-suspend preflight + the abort/FAIL split ---
+assert_contains_file \
+  "R118 the preflight refuses on a masked suspend.target (the user must enable it)" \
+  'REFUSE: suspend.target is MASKED' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R118 the preflight prints the exact user fix command" \
+  'sudo systemctl unmask suspend.target' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R118 the worker abort class exits 2 (distinct from the health FAIL)" \
+  'exit 2; }  # R118' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R118 the tray distinguishes could-not-run from a card FAIL" \
+  'The S3 cycle could NOT RUN — the suspend was refused' \
+  "$VFIO_SCRIPT"
 assert_contains_text \
   "R107 the tray menu keeps its real actions (Toggle hotplug)" \
   'menu.addAction("Toggle hotplug")' \

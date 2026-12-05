@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R117 — bumped on every change; the full history is in changelog.md.
+# Revision: R118 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -1049,7 +1049,20 @@ SCRIPT_NAME="$(basename "$0")"
 # SKIPPED when stdin is not a tty (pkexec — the tray's own dialog already
 # asked), and a genuine cancel now returns 1 — a cancel can never again
 # masquerade as a PASS.
-SCRIPT_REVISION="R117"
+# R118 (the live report: "FAIL (rc=1) — the card did not answer after the
+# cycle... look int error" — root-caused live: suspend.target was MASKED
+# (/etc/systemd/system/suspend.target → /dev/null), so `systemctl suspend`
+# was REFUSED instantly — the host never slept, the worker ABORTED before
+# the health check, and the tray mislabeled the abort as a card FAIL. The
+# card was alive on amdgpu the whole time; the streak was never touched.
+# Fixed: (1) the preflight now DETECTS a masked suspend.target and REFUSES
+# with the exact command the USER must run ("sudo systemctl unmask
+# suspend.target" — the unmask is an admin action, not something the
+# script does silently); (2) the worker's ABORT path now exits 2 (distinct
+# from the health-FAIL's 1), and both the CLI and the tray distinguish
+# them — a failed suspend reports "the cycle could not run" with the
+# streak UNCHANGED, never "the card did not answer".
+SCRIPT_REVISION="R118"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -15219,7 +15232,7 @@ S3_SECS="${VFIO_S3_WAKE_SECS:-10}"
 
 wr_log()  { command -v logger >/dev/null 2>&1 && logger -t vfio-dynamic -- "s3reset: $*" 2>/dev/null || true; }
 wr_note() { [[ "$MANUAL" == "manual" ]] && printf 's3reset: %s\n' "$*" >&2; return 0; }
-wr_die()  { wr_log "ABORT: $*"; wr_note "ABORT: $*"; exit 1; }
+wr_die()  { wr_log "ABORT: $*"; wr_note "ABORT: $*"; exit 2; }  # R118: exit 2 = the abort class (suspend refused, etc.) — distinct from the health-FAIL's 1 so a failed suspend is never reported as a card FAIL.
 
 # R115: the START-GATE hold — while this file exists, the hook's prepare
 # phase waits (bounded) before binding, so a rapid restart can never race
@@ -15350,6 +15363,17 @@ s3_reset_preflights() {
   fi
   have_cmd rtcwake || { note "REFUSE: rtcwake is not installed (util-linux)."; return 1; }
   have_cmd systemd-run || { note "REFUSE: systemd-run is not available."; return 1; }
+  # R118: a MASKED suspend.target makes `systemctl suspend` fail instantly
+  # (the live report: the whole cycle aborted and the tray mislabeled it as
+  # a card FAIL). Detect it and REFUSE — the USER must enable the service
+  # (the unmask is an admin action, deliberately not done silently).
+  if have_cmd systemctl \
+    && [[ "$(systemctl is-enabled suspend.target 2>/dev/null || true)" == "masked" ]]; then
+    note "REFUSE: suspend.target is MASKED — systemctl suspend would fail instantly (the S3 cycle"
+    note "      would abort before the card is ever probed). YOU must enable the service first — run:"
+    say "  sudo systemctl unmask suspend.target"
+    return 1
+  fi
   return 0
 }
 
@@ -15457,6 +15481,10 @@ s3_reset_test() {
   _passes="$(_s3_pass_count)"
   if (( _rc == 0 )); then
     say "✔ PASS — consecutive passes: ${_passes}/5 (the gate for --s3-reset-on)."
+  elif (( _rc == 2 )); then
+    say "✖ The S3 cycle could NOT RUN (worker rc=2) — the suspend was refused or the cycle aborted BEFORE the card was probed."
+    note "The streak is UNCHANGED (${_passes}/5) — there was no card verdict. See: journalctl -t vfio-dynamic | grep s3reset"
+    note "(the live cause was a masked suspend.target — fix: sudo systemctl unmask suspend.target)."
   else
     say "✖ FAIL (worker rc=$_rc) — consecutive passes reset: ${_passes}/5."
     note "The card did not answer after the S3 cycle; see the notes above + the journal (vfio-dynamic, s3reset:)."
@@ -16830,8 +16858,13 @@ def do_s3_test():
         notify("VFIO S3", "Failed to launch pkexec: %s" % e, "critical")
         return
     # R116: the streak is IN the notification — no CLI round-trip needed.
+    # R118: rc=2 is the ABORT class — the cycle could not run (e.g. the
+    # suspend was refused; the live case: a masked suspend.target) — the
+    # streak is UNCHANGED and the card was never probed.
     if rc == 0:
         notify("VFIO S3", "PASS — the card is alive after the S3 cycle. Streak: %s/5 (5 consecutive passes unlock the automatic cycle)." % s3_streak())
+    elif rc == 2:
+        notify("VFIO S3", "The S3 cycle could NOT RUN — the suspend was refused (no card verdict; the streak is unchanged). Fix: sudo systemctl unmask suspend.target — then see: journalctl -t vfio-dynamic | grep s3reset", "critical")
     else:
         notify("VFIO S3", "FAIL (rc=%s) — the card did not answer after the cycle; streak reset to %s/5. See: journalctl -t vfio-dynamic (s3reset)." % (rc, s3_streak()), "critical")
 

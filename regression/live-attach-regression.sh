@@ -3185,10 +3185,6 @@ assert_contains_file \
   '5/5 COMPLETE: enable the automatic S3 reset cycle now' \
   "$VFIO_SCRIPT"
 assert_contains_file \
-  "R121 the worker's manual cooldown skip exits 3 (never a false PASS)" \
-  'SKIPPED: the last cycle ran less than 10 minutes ago' \
-  "$VFIO_SCRIPT"
-assert_contains_file \
   "R121 the worker's manual maintenance skip exits 3" \
   'SKIPPED: a maintenance session is active — no pass recorded' \
   "$VFIO_SCRIPT"
@@ -3197,33 +3193,45 @@ assert_contains_file \
   'do it $(( 5 - _passes )) more time(s)' \
   "$VFIO_SCRIPT"
 assert_contains_file \
-  "R121 the CLI maps rc=3 to an honest SKIPPED verdict" \
-  'the cycle did NOT run (cooldown or an active maintenance session)' \
+  "R121 the CLI maps rc=3 to an honest SKIPPED verdict (R123 lockstep: the cooldown cause is gone)" \
+  'the cycle did NOT run (a maintenance session is active or the conf has no GUEST_GPU_BDF)' \
   "$VFIO_SCRIPT"
 assert_contains_file \
   "R121 the tray maps rc=3 to SKIPPED (streak unchanged)" \
   'The S3 cycle was SKIPPED — no pass recorded' \
   "$VFIO_SCRIPT"
-# --- R122: the next-eligible time in the popups + CLI (no guessing the window) ---
+# --- R123: AUTO-DETECTION replaces the 600s timer (the "stupid timer" verdict) ---
 assert_contains_file \
-  "R122 the worker makes the cooldown stamp world-readable (the tray pattern)" \
-  'chmod 0644 "$STATE_DIR/s3-reset-last.ts"' \
+  "R123 the worker gate is dirty-state detection, not a timer (manual exempt)" \
+  'if [[ "$MANUAL" != "manual" && -n "$GPU_BDF" ]]; then' \
   "$VFIO_SCRIPT"
 assert_contains_file \
-  "R122 the CLI next-eligible helper is defined" \
-  '_s3_next_eligible()' \
+  "R123 a card on a HOST driver is already clean (skip + refresh the stamp)" \
+  'a host driver re-initialized it — already clean' \
   "$VFIO_SCRIPT"
 assert_contains_file \
-  "R122 the CLI prints the next-eligible time after a PASS and a SKIP" \
-  'Next test possible at ${_next}.' \
+  "R123 a dead card skips (S3 will not revive it — the fallback handles it)" \
+  'skipping: the card is dead (S3 will not revive it' \
   "$VFIO_SCRIPT"
 assert_contains_file \
-  "R122 the tray computes the next-eligible time from the cooldown stamp" \
-  'def s3_next_eligible():' \
+  "R123 a clean stamp (no guest session since the last clean) skips" \
+  'skipping: no guest session since the last power-clean' \
   "$VFIO_SCRIPT"
 assert_contains_file \
-  "R122 the tray popups carry the next-eligible time" \
-  'Next test possible at %s.' \
+  "R123 a PASS clean writes the clean stamp" \
+  ': >"$STATE_DIR/s3-card-clean"' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R123 the hook marks the card dirty when a guest session starts" \
+  'action=s3-card-dirty domain=$DOMAIN (a guest session is starting)' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R123 the reset sweep includes the clean stamp (uninstaller rule)" \
+  '${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic}/s3-card-clean' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R123 the CLI note says the tests can run back-to-back (no cooldown)" \
+  'R123: no waiting — the tests can run back-to-back' \
   "$VFIO_SCRIPT"
 assert_contains_text \
   "R107 the tray menu keeps its real actions (Toggle hotplug)" \

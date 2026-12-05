@@ -1062,7 +1062,7 @@ SCRIPT_NAME="$(basename "$0")"
 # from the health-FAIL's 1), and both the CLI and the tray distinguish
 # them — a failed suspend reports "the cycle could not run" with the
 # streak UNCHANGED, never "the card did not answer".
-SCRIPT_REVISION="R122"
+SCRIPT_REVISION="R123"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -13278,6 +13278,18 @@ _dead_gpu_fallback() {
   exit 42
 }
 
+# R123: mark the guest GPU DIRTY for the S3 auto-detection — called when a
+# guest-GPU session actually starts (a successful bind-now, or the
+# live-attach helper launch). The S3 worker power-cleans only when the card
+# is dirty (parked on vfio-pci + this mark); a PASS clean writes the
+# s3-card-clean stamp. No stamp = dirty (a pre-R123 setup, or a crash
+# between mark and clean — clean when in doubt: a missed clean risks the
+# card death, an extra 10s sleep does not).
+_s3_mark_card_dirty() {
+  rm -f "/var/lib/vfio-dynamic/s3-card-clean" 2>/dev/null || true
+  hook_log "action=s3-card-dirty domain=$DOMAIN (a guest session is starting)"
+}
+
 case "$PHASE" in
   prepare)
     # R115: the S3 START-GATE — while an S3 power-clean cycle is in flight
@@ -13406,6 +13418,8 @@ case "$PHASE" in
         # and hot-attaches.
         setsid /usr/local/sbin/vfio-live-attach.sh "$DOMAIN" "$_la_delay" \
           </dev/null >>/var/log/vfio-live-attach.log 2>&1 &
+        # R123: the helper will hand the card to the guest — mark it dirty.
+        _s3_mark_card_dirty
         : # let libvirt proceed — VM starts without the GPU.
       elif printf '%s' "$DOMAIN_XML" | vm_uses_guest_gpu; then
         say "vfio-libvirt-hook: VM '$DOMAIN' has guest GPU attached; binding to vfio-pci."
@@ -13413,6 +13427,8 @@ case "$PHASE" in
         if _bind_now; then
           hook_log "action=bind-now-done rc=0"
           rm -f "/var/lib/vfio-dynamic/dead-gpu-fallback.$DOMAIN" 2>/dev/null || true
+          # R123: the guest is taking the card — mark it dirty for the S3 gate.
+          _s3_mark_card_dirty
         else
           _rc=$?
           hook_log "action=bind-now-failed rc=$_rc"
@@ -13435,6 +13451,8 @@ case "$PHASE" in
         hook_log "action=bind-now-done rc=0"
         # R64: a healthy bind clears the dead-GPU fallback loop-guard stamp.
         rm -f "/var/lib/vfio-dynamic/dead-gpu-fallback.$DOMAIN" 2>/dev/null || true
+        # R123: the guest is taking the card — mark it dirty for the S3 gate.
+        _s3_mark_card_dirty
       else
         _rc=$?
         hook_log "action=bind-now-failed rc=$_rc"
@@ -15265,24 +15283,48 @@ if ls "$STATE_DIR"/maintenance-mode.* >/dev/null 2>&1; then
   exit 0
 fi
 
-# 3. Cooldown: one VM stop = at most one S3 cycle (600s, like the autoheal).
-# R121: in MANUAL mode the skip exits 3 (the SKIPPED class) with the wait
-# time — a too-soon re-run of the 5x protocol would otherwise read as a
-# PASS while NO cycle ran and NO pass was recorded.
-_now=$(date +%s); _last=0
-[[ -r "$STATE_DIR/s3-reset-last.ts" ]] && _last="$(cat "$STATE_DIR/s3-reset-last.ts" 2>/dev/null || echo 0)"
-if [[ "$_last" =~ ^[0-9]+$ ]] && (( _now - _last < 600 )); then
-  wr_log "skipping: an S3 cycle ran less than 600s ago"
-  if [[ "$MANUAL" == "manual" ]]; then
-    wr_note "SKIPPED: the last cycle ran less than 10 minutes ago (cooldown) — no pass recorded. Re-run in ~$(( 600 - (_now - _last) ))s."
-    exit 3
+# 3. R123: AUTO-DETECTION replaces the fixed 600s timer (the operator's
+#    verdict: "stupid timer"). The cycle exists to wipe GUEST-USED firmware
+#    state, so the gate is whether the card is actually DIRTY — not how long
+#    since the last cycle:
+#    a) MANUAL mode (--s3-test / the tray) is EXEMPT from every gate below —
+#       the explicit confirm dialog IS the guard; the 5x protocol can run
+#       back-to-back.
+#    b) a card held by a HOST driver (amdgpu/nouveau/nvidia/...) is already
+#       re-initialized — clean: refresh the clean stamp and skip (the R109
+#       clean-first-attach logic, vendor-neutral: any driver != vfio-pci).
+#    c) a card that is DEAD (off the bus / vendor 0xffff) — S3 will not
+#       revive it (the established zombie verdict: host reboot); skip and
+#       let the dead-GPU fallback handle the next start (this also avoids a
+#       spurious auto FAIL resetting the manual streak).
+#    d) the clean stamp (s3-card-clean, written by a PASS clean, removed by
+#       the hook when a guest session starts): present = the card is NOT
+#       dirty — skip; absent = dirty (a pre-R123 setup, or a guest session
+#       since the last clean) — clean when in doubt: a missed clean risks
+#       the card death, an extra 10s sleep does not.
+#    Flapping (why no timer is needed): a stop only fires when a session
+#    ran (the hook's stopped-phase trigger + the dirty mark); the dead-GPU
+#    fallback's own loop guard (one fallback per VM per 10 min) caps any
+#    crash-restart loop; the start-gate (s3-hold) makes each restart wait
+#    for its clean.
+GPU_BDF="$(awk -F= '/^GUEST_GPU_BDF=/{v=$2; gsub(/"/,"",v); print v; exit}' "$CONF_FILE" 2>/dev/null || true)"
+if [[ "$MANUAL" != "manual" && -n "$GPU_BDF" ]]; then
+  _drv="$(basename "$(readlink -f "/sys/bus/pci/devices/$GPU_BDF/driver" 2>/dev/null)" 2>/dev/null || true)"
+  _ven="$(cat "/sys/bus/pci/devices/$GPU_BDF/vendor" 2>/dev/null | tr -d '[:space:]')"
+  if [[ -n "$_drv" && "$_drv" != "vfio-pci" ]]; then
+    : >"$STATE_DIR/s3-card-clean" 2>/dev/null || true
+    wr_log "skipping: the card is on $_drv (a host driver re-initialized it — already clean)"
+    exit 0
   fi
-  exit 0
+  if [[ -z "$_ven" || "$_ven" == "0xffff" ]]; then
+    wr_log "skipping: the card is dead (S3 will not revive it — the dead-GPU fallback handles the next start)"
+    exit 0
+  fi
+  if [[ -e "$STATE_DIR/s3-card-clean" ]]; then
+    wr_log "skipping: no guest session since the last power-clean (the card is not dirty)"
+    exit 0
+  fi
 fi
-printf '%s\n' "$_now" >"$STATE_DIR/s3-reset-last.ts" 2>/dev/null || true
-# R122: world-readable (the pass-log pattern) so the tray can compute the
-# next-eligible time without root.
-chmod 0644 "$STATE_DIR/s3-reset-last.ts" 2>/dev/null || true
 
 # 4. Preflight: deep sleep must be SELECTED (s2idle does not cut slot power).
 if [[ -r /sys/power/mem_sleep ]]; then
@@ -15322,7 +15364,7 @@ fi
 # (the host sleeps here; the RTC alarm wakes it ~S3_SECS later)
 
 # 6. Post-resume health check: the card must answer with a real vendor id.
-GPU_BDF="$(awk -F= '/^GUEST_GPU_BDF=/{v=$2; gsub(/"/,"",v); print v; exit}' "$CONF_FILE" 2>/dev/null || true)"
+# (GPU_BDF was read in step 3; R123 keeps the empty-conf guard here.)
 if [[ -z "$GPU_BDF" ]]; then
   wr_log "no GUEST_GPU_BDF in conf; health check skipped"
   # R121: the manual run reports an honest SKIPPED (exit 3), never a PASS.
@@ -15342,6 +15384,10 @@ if [[ -n "$_v" && "$_v" != "0xffff" && -n "$_c" && "$_c" != "ffffffff" ]]; then
   # R116: world-readable (the live-attach-mode pattern) so the tray can
   # count the streak without root.
   chmod 0644 "$STATE_DIR/s3-test-pass.log" 2>/dev/null || true
+  # R123: the power-clean wiped the guest-used state — mark the card CLEAN
+  # for the auto-detection gate (the hook removes this when the NEXT guest
+  # session starts).
+  : >"$STATE_DIR/s3-card-clean" 2>/dev/null || true
   wr_note "PASS: card alive after S3 (vendor=$_v link=$_link)"
   exit 0
 fi
@@ -15513,21 +15559,6 @@ s3_reset_toggle() {
   return 0
 }
 
-# R122: when the worker's 600s cooldown allows the next manual test — prints
-# "HH:MM" (local time) from the cooldown stamp, nothing when no cooldown is
-# active. The stamp is world-readable (the pass-log pattern), so this needs
-# no root; used by the PASS/SKIPPED lines so the operator never has to guess
-# the 10-minute window.
-_s3_next_eligible() {
-  local _sd="${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic}" _ts _rem
-  [[ -r "$_sd/s3-reset-last.ts" ]] || return 0
-  _ts="$(cat "$_sd/s3-reset-last.ts" 2>/dev/null || echo 0)"
-  [[ "$_ts" =~ ^[0-9]+$ ]] || return 0
-  _rem=$(( _ts + 600 - $(date +%s) ))
-  (( _rem > 0 )) || return 0
-  date -d "@$(( _ts + 600 ))" +%H:%M 2>/dev/null || printf '%ss more' "$_rem"
-}
-
 # R103: ONE manual S3 cycle + the post-resume health check (no VM involved).
 # The host sleeps ~10s NOW — run it deliberately. PASS/FAIL is recorded and
 # counts toward the 5/5 gate for --s3-reset-on.
@@ -15556,31 +15587,25 @@ s3_reset_test() {
   local _rc=0
   "$S3_RESET_WORKER" manual || _rc=$?
   say
-  local _passes _next
+  local _passes
   _passes="$(_s3_pass_count)"
-  _next="$(_s3_next_eligible)"
   if (( _rc == 0 )); then
-    # R121: the PASS line now says exactly what to do next — the state-aware
+    # R121: the PASS line says exactly what to do next — the state-aware
     # instruction on every cycle (the live report: "it says 1/5 done should i
     # do 4 times more?" — the answer belongs IN the output, not in a manual).
-    # R122: plus WHEN the next test is possible (the cooldown window).
+    # R123: no cooldown any more (auto-detection replaced the timer) — the
+    # protocol can run back-to-back.
     if (( _passes >= 5 )); then
       say "✔ PASS — 5/5 COMPLETE: enable the automatic cycle now (sudo $SCRIPT_NAME --s3-reset-on, or the tray's 'S3 reset cycle')."
     else
       say "✔ PASS — consecutive passes: ${_passes}/5 — do it $(( 5 - _passes )) more time(s)."
       note "Each pass: start the VM, use it, shut it down FROM INSIDE Windows, then run the test again."
-      note "(A FAIL resets the streak to 0; the worker's cooldown blocks a re-run within 10 minutes.)"
-    fi
-    if [[ -n "$_next" ]]; then
-      note "Next test possible at ${_next}."
+      note "(A FAIL resets the streak to 0; R123: no waiting — the tests can run back-to-back.)"
     fi
   elif (( _rc == 3 )); then
-    say "• SKIPPED (worker rc=3) — the cycle did NOT run (cooldown or an active maintenance session)."
-    note "The streak is UNCHANGED (${_passes}/5) — NO pass was recorded. Wait for the cooldown (10 min"
-    note "between cycles) / leave maintenance mode, then re-run the test."
-    if [[ -n "$_next" ]]; then
-      note "Next test possible at ${_next}."
-    fi
+    say "• SKIPPED (worker rc=3) — the cycle did NOT run (a maintenance session is active or the conf has no GUEST_GPU_BDF)."
+    note "The streak is UNCHANGED (${_passes}/5) — NO pass was recorded. Leave maintenance mode /"
+    note "check the conf, then re-run the test."
   elif (( _rc == 2 )); then
     say "✖ The S3 cycle could NOT RUN (worker rc=2) — the suspend was refused or the cycle aborted BEFORE the card was probed."
     note "The streak is UNCHANGED (${_passes}/5) — there was no card verdict. See: journalctl -t vfio-dynamic | grep s3reset"
@@ -16896,21 +16921,6 @@ def s3_streak():
     except Exception:
         return 0
 
-def s3_next_eligible():
-    # R122: when the worker's 10-minute cooldown allows the next manual test
-    # ("HH:MM", local time), from the world-readable cooldown stamp; empty
-    # when no cooldown is active. Used by the PASS/SKIPPED popups so the
-    # operator never has to guess the window.
-    try:
-        import time
-        with open("/var/lib/vfio-dynamic/s3-reset-last.ts") as f:
-            ts = int(f.read().strip())
-        if ts + 600 > int(time.time()):
-            return time.strftime("%H:%M", time.localtime(ts + 600))
-    except Exception:
-        pass
-    return ""
-
 def do_s3_toggle():
     # R112: the state-aware S3 toggle (the maintenance pattern). Enable runs
     # --s3-reset-on — the 5/5 gate refuses unless 5 consecutive passing
@@ -17001,21 +17011,18 @@ def do_s3_test():
     # streak is UNCHANGED and the card was never probed.
     # R121: the PASS popup is STATE-AWARE and says what to do next on every
     # cycle ("do it N more time(s)" / "5/5 COMPLETE — enable it now"), and
-    # rc=3 is the SKIPPED class (cooldown / maintenance / no-conf: no cycle
-    # ran, no pass recorded) — never reported as a PASS or a card FAIL.
+    # rc=3 is the SKIPPED class (maintenance / no-conf: no cycle ran, no
+    # pass recorded) — never reported as a PASS or a card FAIL.
+    # R123: no cooldown any more (auto-detection replaced the timer) — the
+    # tests can run back-to-back.
     if rc == 0:
         n = s3_streak()
         if n >= 5:
             notify("VFIO S3", "PASS — the card is alive after the S3 cycle. 5/5 COMPLETE: enable the automatic S3 reset cycle now (this menu → 'S3 reset cycle').")
         else:
-            # R122: append WHEN the next test is possible (the cooldown).
-            nxt = s3_next_eligible()
-            extra = (" Next test possible at %s." % nxt) if nxt else ""
-            notify("VFIO S3", "PASS — the card is alive after the S3 cycle. Streak: %s/5 — do it %d more time(s): start the VM, use it, shut it down FROM INSIDE Windows, then run 'S3 test one cycle' again. (A FAIL resets the streak to 0; at 5/5 the 'S3 reset cycle' toggle unlocks.)%s" % (n, 5 - n, extra))
+            notify("VFIO S3", "PASS — the card is alive after the S3 cycle. Streak: %s/5 — do it %d more time(s): start the VM, use it, shut it down FROM INSIDE Windows, then run 'S3 test one cycle' again (back-to-back is fine — no cooldown). (A FAIL resets the streak to 0; at 5/5 the 'S3 reset cycle' toggle unlocks.)" % (n, 5 - n))
     elif rc == 3:
-        nxt = s3_next_eligible()
-        extra = (" Next test possible at %s." % nxt) if nxt else ""
-        notify("VFIO S3", "The S3 cycle was SKIPPED — no pass recorded, the streak stays %s/5. (The last cycle ran less than 10 minutes ago, or a maintenance session is active.) Wait a bit / leave maintenance, then run the test again.%s" % (s3_streak(), extra))
+        notify("VFIO S3", "The S3 cycle was SKIPPED — no pass recorded, the streak stays %s/5. (A maintenance session is active, or the conf has no GUEST_GPU_BDF.) Leave maintenance / fix the conf, then run the test again." % s3_streak())
     elif rc == 2:
         notify("VFIO S3", "The S3 cycle could NOT RUN — the suspend was refused (no card verdict; the streak is unchanged). Common causes: masked targets (sudo systemctl unmask sleep.target suspend.target), an anti-sleep tool's AllowSuspend=no drop-in or polkit deny rule, or a boot service re-applying either at every boot. See: journalctl -t vfio-dynamic | grep s3reset", "critical")
     else:
@@ -18276,7 +18283,7 @@ remove_live_attach() {
   # R103: the S3 reset cycle is dynamic-binding infrastructure too — sweep
   # the worker + its state files (the uninstaller rule).
   rm -f "$S3_RESET_WORKER" 2>/dev/null || true
-  rm -f "${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic}/s3-reset-last.ts" "${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic}/s3-test-pass.log" 2>/dev/null || true
+  rm -f "${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic}/s3-reset-last.ts" "${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic}/s3-test-pass.log" "${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic}/s3-card-clean" 2>/dev/null || true
   # R114: reset the conf key too — a swept worker with the key still ON is
   # a stale silent-no-op state (early binding has no hook to fire it).
   # Guarded so this stays safe even when the conf is already gone.

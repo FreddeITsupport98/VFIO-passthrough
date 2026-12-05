@@ -1026,7 +1026,7 @@ fi
 exit 0
 EOF
 chmod +x "$H/s3bin/"*
-rm -f "$H/out/s3-calls" "$H/out/s3state/s3-reset-last.ts" "$H/out/s3state/s3-test-pass.log"
+rm -f "$H/out/s3-calls" "$H/out/s3state/s3-reset-last.ts" "$H/out/s3state/s3-card-clean" "$H/out/s3state/s3-test-pass.log"
 R82_H="$H" VFIO_DYNAMIC_DIR="$H/out/s3state" PATH="$H/s3bin:/usr/bin:/bin" \
   bash "$H/s3worker.sh" manual >/dev/null 2>&1 || true
 ck_grep "28q the sequence fires: RTC alarm then systemd suspend" "systemctl-args: suspend" "$H/out/s3-calls"
@@ -1037,24 +1037,30 @@ _rc2=0
 R82_H="$H" VFIO_DYNAMIC_DIR="$H/out/s3state" PATH="$H/s3bin:/usr/bin:/bin" \
   bash "$H/s3worker.sh" manual >/dev/null 2>&1 || _rc2=$?
 _n_s3b="$(grep -c "rtcwake-args" "$H/out/s3-calls" 2>/dev/null || echo 0)"
-if [[ "$_n_s3" == "$_n_s3b" ]]; then
-  printf 'PASS: 28t the 600s cooldown blocks a second cycle\n'; PASS=$((PASS+1))
+# 28t (R123): the MANUAL re-run is NOT timer-blocked any more (the explicit
+# confirm is the guard) — it cycles again and records a second PASS.
+if [[ "$_n_s3b" == "$((_n_s3 + 1))" && "$_rc2" == "0" ]]; then
+  printf 'PASS: 28t the manual re-run cycles again (R123: no cooldown — back-to-back is fine)\n'; PASS=$((PASS+1))
 else
-  printf 'FAIL: 28t the second run cycled again (%s -> %s)\n' "$_n_s3" "$_n_s3b" >&2; FAIL=$((FAIL+1)); FAILED+=("28t s3 cooldown")
+  printf 'FAIL: 28t the manual re-run did not cycle again (%s -> %s, rc=%s)\n' "$_n_s3" "$_n_s3b" "$_rc2" >&2; FAIL=$((FAIL+1)); FAILED+=("28t s3 manual rerun")
 fi
-# 28v (R121): the too-soon MANUAL re-run exits 3 (the SKIPPED class) — a
-# deliberate test that did NOT run can never be reported as a PASS.
-if [[ "$_rc2" == "3" ]]; then
-  printf 'PASS: 28v the manual cooldown skip exits 3 (the SKIPPED class, never a false PASS)\n'; PASS=$((PASS+1))
+# 28v (R123): the DETACHED re-run skips — the auto-detection sees a clean
+# card (the passes wrote the s3-card-clean stamp; no guest session since).
+_rc3=0
+R82_H="$H" VFIO_DYNAMIC_DIR="$H/out/s3state" PATH="$H/s3bin:/usr/bin:/bin" \
+  bash "$H/s3worker.sh" >/dev/null 2>&1 || _rc3=$?
+_n_s3c="$(grep -c "rtcwake-args" "$H/out/s3-calls" 2>/dev/null || echo 0)"
+if [[ "$_n_s3c" == "$_n_s3b" && "$_rc3" == "0" ]]; then
+  printf 'PASS: 28v the detached re-run skips (auto-detection: the card is not dirty)\n'; PASS=$((PASS+1))
 else
-  printf 'FAIL: 28v the manual cooldown skip exited %s (wanted 3)\n' "$_rc2" >&2; FAIL=$((FAIL+1)); FAILED+=("28v s3 skip class")
+  printf 'FAIL: 28v the detached re-run cycled anyway (%s -> %s, rc=%s)\n' "$_n_s3b" "$_n_s3c" "$_rc3" >&2; FAIL=$((FAIL+1)); FAILED+=("28v s3 autodetect skip")
 fi
 
 # 28u (R119): with logind answering CanSuspend=no the worker must ABORT
 # (exit 2, the abort class) BEFORE any rtcwake/systemctl call — the
 # AllowSuspend=no / polkit blocker class (healthy targets, refused verb).
 printf 'no\n' > "$H/out/busctl-answer"
-rm -f "$H/out/s3state/s3-reset-last.ts" "$H/out/s3-calls"
+rm -f "$H/out/s3state/s3-card-clean" "$H/out/s3-calls"
 R82_H="$H" VFIO_DYNAMIC_DIR="$H/out/s3state" PATH="$H/s3bin:/usr/bin:/bin" \
   bash "$H/s3worker.sh" manual >/dev/null 2>&1 || true
 if [[ ! -s "$H/out/s3-calls" ]] && grep -q 'ABORT: logind refuses suspend' "$H/out/s3-logger" 2>/dev/null; then

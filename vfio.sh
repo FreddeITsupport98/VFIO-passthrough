@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R109 — bumped on every change; the full history is in changelog.md.
+# Revision: R110 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -952,7 +952,21 @@ SCRIPT_NAME="$(basename "$0")"
 # the-XML grep grabbed the NIC's interface model (the dive caught
 # remembered_video=e1000e, an Intel NIC model; the restore only stayed
 # correct because the unknown-value fallback maps to 'none').
-SCRIPT_REVISION="R109"
+# R110 (the live report: "can you do same with from booting vm on hotplug
+# off dynamic then iswitch to after vm shutdown not force to turn on hotplug
+# and make hotplug be succescufl beacuse it gives the card died"): the SAME
+# death through a different door — a cold (hotplug-off) session leaves the
+# card parked on vfio-pci with guest-used state, and toggling hotplug ON
+# after the shutdown points the next start's hot-attach at that dirty card
+# (the attach reset hits the AMD reset gap — the exact R109-dive chain). The
+# R109 survival-clean is now a SHARED helper (_card_clean_for_next_attach:
+# rebind a vfio-parked card to amdgpu so the driver re-initializes it) and
+# the hotplug TOGGLE calls it after every successful per-VM apply — both
+# directions safe: flipping to ON = the helper binds from amdgpu (the
+# proven-surviving boot-0 path); flipping to OFF = the next cold attach is
+# the clean first-attach-from-amdgpu. A no-op whenever the card is already
+# on amdgpu (the normal parked-between-sessions state under R108).
+SCRIPT_REVISION="R110"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -14716,6 +14730,14 @@ live_attach_toggle() {
       # auto-restore from the dead-GPU fallback — clear this VM's flag so
       # the stopped phase never re-flips against the user's fresh choice.
       rm -f "/var/lib/vfio-dynamic/restore-mode-off.$_dom" 2>/dev/null || true
+      # R110: the card-survival clean — a toggle after a guest-used session
+      # (cold session -> release parks the card on vfio-pci -> toggle) must
+      # leave a CLEAN card for the next start: rebind to amdgpu so the
+      # driver re-initializes it. Both directions safe: flipping to ON =
+      # the helper binds from amdgpu (the proven-surviving path); flipping
+      # to OFF = the next cold attach is the clean first-attach. No-op when
+      # the card is already on amdgpu.
+      _card_clean_for_next_attach "$_dom"
     else
       _skipped=1
     fi
@@ -14794,6 +14816,39 @@ for k, v in want.items():
 tree.write(path)
 sys.exit(0)
 PYMEOF
+}
+
+# R109/R110: the CARD-SURVIVAL CLEAN — rebind the card to amdgpu whenever it
+# is found parked on vfio-pci, so the driver re-initializes it and the NEXT
+# VM start (the helper's hot-attach OR a cold attach) is the proven clean
+# first-attach-from-amdgpu. Called after every successful maintenance revert
+# (R109) AND after every successful hotplug-toggle apply (R110 — the live
+# report: switching hotplug off -> on after a shutdown killed the card at
+# the next hot-attach; the previous cold session left it parked with
+# guest-used state and the attach reset hit the AMD reset gap). Best-effort
+# + journaled; a no-op when the card is already on amdgpu. $1 = domain label
+# for the journal line.
+_card_clean_for_next_attach() {
+  local _cdom="${1:-unknown}"
+  (( DRY_RUN )) && return 0
+  [[ -n "${GUEST_GPU_BDF:-}" ]] || return 0
+  [[ "$(bdf_driver_name "${GUEST_GPU_BDF}" 2>/dev/null || true)" == "vfio-pci" ]] || return 0
+  note "  '$_cdom': the card is parked on vfio-pci — rebinding to amdgpu so the next VM start attaches a CLEAN card."
+  if printf '%s\n' "${GUEST_GPU_BDF}" >/sys/bus/pci/drivers/vfio-pci/unbind 2>/dev/null; then
+    sleep 1
+    printf '%s\n' "${GUEST_GPU_BDF}" >/sys/bus/pci/drivers/amdgpu/bind 2>/dev/null || true
+    sleep 2
+    if [[ "$(bdf_driver_name "${GUEST_GPU_BDF}" 2>/dev/null || true)" == "amdgpu" ]] \
+      && [[ -r "/sys/bus/pci/devices/${GUEST_GPU_BDF}/vendor" ]]; then
+      say "  ✔ Card rebound to amdgpu (the driver re-initializes it = clean state; the next VM start is a safe first-attach)."
+      command -v logger >/dev/null 2>&1 && logger -t vfio-dynamic -- "card-cleaned domain=$_cdom rebound=amdgpu (survival guarantee)" 2>/dev/null || true
+    else
+      note "  WARN: could not rebind the card to amdgpu ($(bdf_driver_name "${GUEST_GPU_BDF}" 2>/dev/null || echo unknown)) — it stays parked; a rapid next start may hit the reset bug."
+    fi
+  else
+    note "  WARN: could not unbind the card from vfio-pci — it stays parked; a rapid next start may hit the reset bug."
+  fi
+  return 0
 }
 
 # R101: enable maintenance for ONE shut-off guest-GPU VM. Writes the
@@ -14930,35 +14985,9 @@ _maintenance_revert_vm() {
   rm -f "$_flag" 2>/dev/null || true
   command -v logger >/dev/null 2>&1 && logger -t vfio-dynamic -- "maintenance: off domain=$_dom restored_mode=$_rmode restored_video=$_vtype" 2>/dev/null || true
   say "  ✔ '$_dom': maintenance OFF — restored (mode=$_rmode video=$_vtype)"
-  #
-  # R109: the CARD-SURVIVAL GUARANTEE (the live report: "card dies instant
-  # at vm start" right after leaving maintenance). The log dive found the
-  # death was a COLD attach on a card parked on vfio-pci with GUEST-USED
-  # state (the pre-R108 maintenance session had hot-attached it). With R108
-  # the card stays on amdgpu for the whole session and this block is a
-  # no-op — but if the card is parked on vfio-pci right now (a messy
-  # transition, a mid-session toggle, or a pre-R108 session), rebind it to
-  # amdgpu so the driver re-initializes it: the next VM start then attaches
-  # a CLEAN card (the known-good first-attach-from-amdgpu path — proven in
-  # the same dive: the post-reboot start bound from amdgpu and SURVIVED).
-  if (( ! DRY_RUN )) && [[ -n "${GUEST_GPU_BDF:-}" ]] \
-    && [[ "$(bdf_driver_name "${GUEST_GPU_BDF}" 2>/dev/null || true)" == "vfio-pci" ]]; then
-    note "  '$_dom': the card is parked on vfio-pci — rebinding to amdgpu so the next VM start attaches a CLEAN card."
-    if printf '%s\n' "${GUEST_GPU_BDF}" >/sys/bus/pci/drivers/vfio-pci/unbind 2>/dev/null; then
-      sleep 1
-      printf '%s\n' "${GUEST_GPU_BDF}" >/sys/bus/pci/drivers/amdgpu/bind 2>/dev/null || true
-      sleep 2
-      if [[ "$(bdf_driver_name "${GUEST_GPU_BDF}" 2>/dev/null || true)" == "amdgpu" ]] \
-        && [[ -r "/sys/bus/pci/devices/${GUEST_GPU_BDF}/vendor" ]]; then
-        say "  ✔ Card rebound to amdgpu (the driver re-initializes it = clean state; the next VM start is a safe first-attach)."
-        command -v logger >/dev/null 2>&1 && logger -t vfio-dynamic -- "maintenance: card-cleaned domain=$_dom rebound=amdgpu (survival guarantee)" 2>/dev/null || true
-      else
-        note "  WARN: could not rebind the card to amdgpu ($(bdf_driver_name "${GUEST_GPU_BDF}" 2>/dev/null || echo unknown)) — it stays parked; a rapid next start may hit the reset bug."
-      fi
-    else
-      note "  WARN: could not unbind the card from vfio-pci — it stays parked; a rapid next start may hit the reset bug."
-    fi
-  fi
+  # R109/R110: the card-survival clean (the shared helper — rebind a
+  # vfio-parked card to amdgpu so the next VM start is a clean attach).
+  _card_clean_for_next_attach "$_dom"
   return 0
 }
 

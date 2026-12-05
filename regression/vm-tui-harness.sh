@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vm-tui-harness.sh — the consolidated R82-R109 validation suite for the
+# vm-tui-harness.sh — the consolidated R82-R110 validation suite for the
 # built-in VM manager, the Looking Glass integration, and the debug
 # windows (relocated into the repo at R95 after /tmp wiped the scratch
 # harness TWICE in one arc; the scratch dir is now a per-run mktemp).
@@ -69,6 +69,8 @@
 #      helper self-abort + the tray maintenance state).
 #   34. (R109) the maintenance-leave card-survival guarantee (amdgpu
 #      re-clean) + the video-remember <video>-block anchor fix.
+#   35. (R110) the shared card-survival clean also fires on the hotplug
+#      toggle (the off-session dirty-card hot-attach death).
 # Scratch: a per-run mktemp dir (cleaned on exit); zero host side effects.
 set -uo pipefail
 
@@ -1177,7 +1179,22 @@ ck_grep "33f the tray has a maintenance color" '_BLUE = "#0074d9"' "$REPO/vfio.s
 # first-<model> grep grabbed the NIC's model — remembered_video=e1000e).
 ck_grep "34a the video-remember anchors to the <video> block (the e1000e fix)" "/<video>/{inv=1} inv{print}" "$REPO/vfio.sh"
 ck_grep "34b the revert rebounds a parked card to amdgpu (survival guarantee)" 'rebinding to amdgpu so the next VM start attaches a CLEAN card' "$REPO/vfio.sh"
-ck_grep "34c the card clean-up is journal-logged" 'maintenance: card-cleaned domain=$_dom' "$REPO/vfio.sh"
+ck_grep "34c the card clean-up is journal-logged (R110 lockstep: the shared helper)" 'card-cleaned domain=$_cdom rebound=amdgpu' "$REPO/vfio.sh"
+
+# 35 (R110): the SAME death through a different door — a cold (hotplug-off)
+# session leaves the card parked on vfio-pci with guest-used state, and
+# toggling hotplug ON after the shutdown points the next hot-attach at that
+# dirty card. The survival-clean is now the SHARED helper and the TOGGLE
+# calls it after every successful per-VM apply.
+ck_grep "35a the shared card-clean helper is defined" '_card_clean_for_next_attach()' "$REPO/vfio.sh"
+_n_cclean="$(grep -cF '_card_clean_for_next_attach "$_dom"' "$REPO/vfio.sh" 2>/dev/null || echo 0)"
+if [[ "$_n_cclean" == "2" ]]; then
+  printf 'PASS: 35b both call sites wired (maintenance revert + hotplug toggle)\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 35b expected 2 call sites (revert + toggle), saw %s\n' "$_n_cclean" >&2; FAIL=$((FAIL+1)); FAILED+=("35b two clean call sites")
+fi
+ck_grep "35c the toggle documents the dirty-card rationale" 'a toggle after a guest-used session' "$REPO/vfio.sh"
+ck_grep "35d the clean is a no-op when the card is already on amdgpu" 'a no-op when the card is already on amdgpu' "$REPO/vfio.sh"
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"

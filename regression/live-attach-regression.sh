@@ -2981,8 +2981,21 @@ assert_contains_file \
   'rebinding to amdgpu so the next VM start attaches a CLEAN card' \
   "$VFIO_SCRIPT"
 assert_contains_file \
-  "R109 the card clean-up is journal-logged" \
-  'maintenance: card-cleaned domain=$_dom' \
+  "R109 the card clean-up is journal-logged (R110 lockstep: the shared helper)" \
+  'card-cleaned domain=$_cdom rebound=amdgpu' \
+  "$VFIO_SCRIPT"
+# --- R110: the card-survival clean also fires on the hotplug toggle ---
+assert_contains_file \
+  "R110 the shared card-clean helper is defined" \
+  '_card_clean_for_next_attach()' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R110 the hotplug toggle calls the clean after a successful apply" \
+  '# R110: the card-survival clean — a toggle after a guest-used session' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R110 the toggle documents the both-directions safety" \
+  'the helper binds from amdgpu (the proven-surviving path)' \
   "$VFIO_SCRIPT"
 assert_contains_text \
   "R107 the tray menu keeps its real actions (Toggle hotplug)" \

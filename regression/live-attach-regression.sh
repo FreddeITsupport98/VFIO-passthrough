@@ -3024,8 +3024,8 @@ assert_contains_file \
   'menu.addAction("S3 test one cycle…")' \
   "$VFIO_SCRIPT"
 assert_contains_file \
-  "R112 the tray S3 toggle surfaces the 5/5 refusal as its own notification" \
-  "Refused (rc=%s) — the 5/5 manual protocol gate" \
+  "R112 the tray S3 toggle surfaces the 5/5 refusal as its own notification (R116 lockstep: the streak form)" \
+  'Refused (rc=%s)' \
   "$VFIO_SCRIPT"
 assert_contains_file \
   "R112 the tray S3 polkit file is installed (3 argv1-scoped actions)" \
@@ -3073,6 +3073,36 @@ assert_contains_file \
 assert_contains_file \
   "R115 the trigger is phase-gated to actual stops" \
   'if [[ "$PHASE" == "stopped" && "${VFIO_DYNAMIC_S3_RESET:-0}" == "1" ]]' \
+  "$VFIO_SCRIPT"
+# --- R116: the S3 streak is visible everywhere ---
+assert_contains_file \
+  "R116 the tray counts the trailing PASS streak" \
+  'def s3_streak():' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R116 the menu label shows the progress toward the gate while OFF" \
+  'S3 reset cycle (currently OFF%s' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R116 the test PASS notification carries the streak" \
+  'Streak: %s/5 (5 consecutive passes unlock the automatic cycle)' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R116 the toggle refusal carries the streak" \
+  'Refused (rc=%s) — streak %s/5 (the 5/5 manual protocol gate)' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R116 the worker makes the pass log world-readable (the tray pattern)" \
+  'chmod 0644 "$STATE_DIR/s3-test-pass.log"' \
+  "$VFIO_SCRIPT"
+# --- R117: the false-PASS fix (pkexec cannot prompt) ---
+assert_contains_file \
+  "R117 the confirm is skipped when stdin is not a tty (pkexec)" \
+  'if [[ -t 0 ]]; then' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R117 a genuine cancel returns 1 (never masquerades as PASS)" \
+  'non-interactive run — the confirm is skipped' \
   "$VFIO_SCRIPT"
 assert_contains_text \
   "R107 the tray menu keeps its real actions (Toggle hotplug)" \

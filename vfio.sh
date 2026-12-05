@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R115 — bumped on every change; the full history is in changelog.md.
+# Revision: R117 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -1027,7 +1027,29 @@ SCRIPT_NAME="$(basename "$0")"
 # so the S3 clean fires on forced stops too; a card that dies AT the
 # stop is caught by the worker's health check (FAIL verdict + the R96
 # fallback boots the VM GPU-less).
-SCRIPT_REVISION="R115"
+# R116 (the live report — the tray S3 notifications "PASS — the card is
+# alive... Check the streak: vfio --s3-reset-on says how many of 5" +
+# "Refused (rc=1) — the 5/5 manual protocol gate..." — "it does not show
+# if it passes or toggle work"): the STREAK is now visible everywhere.
+# The worker chmods the pass log 0644 after every append (the live-attach-
+# mode world-readable pattern — the user-session tray can read it without
+# root); the tray counts the trailing PASS streak itself (s3_streak — a
+# FAIL resets it, the CLI's own logic); the menu label shows the progress
+# toward the gate while OFF ("S3 reset cycle (currently OFF — streak N/5)");
+# and every notification carries the number: the test PASS ("Streak: N/5"),
+# the test FAIL ("Streak reset to N/5"), and the toggle refusal ("streak
+# N/5 — run 5 passing test cycles first"). No more CLI round-trip to see
+# where the gate stands.
+# R117 (a REAL bug the R116 live check exposed — the pass log DID NOT
+# EXIST yet the tray had shown a PASS): --s3-test's interactive confirm
+# can't work under pkexec (no terminal stdin) — the read EOF'd into a
+# silent "Cancelled" that RETURNED 0, and the tray rendered rc=0 as a
+# FALSE "PASS — the card is alive" while NO cycle ever ran (hence the
+# contradictory 0/5 refusal + the missing log). Fix: the confirm is
+# SKIPPED when stdin is not a tty (pkexec — the tray's own dialog already
+# asked), and a genuine cancel now returns 1 — a cancel can never again
+# masquerade as a PASS.
+SCRIPT_REVISION="R117"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -15262,6 +15284,9 @@ _link="$(cat "/sys/bus/pci/devices/$GPU_BDF/current_link_speed" 2>/dev/null || e
 if [[ -n "$_v" && "$_v" != "0xffff" && -n "$_c" && "$_c" != "ffffffff" ]]; then
   wr_log "PASS: card alive after S3 (vendor=$_v config=$_c link=$_link) — cold-attach ready"
   printf '%s PASS vendor=%s link=%s\n' "$(date -Is 2>/dev/null || date)" "$_v" "$_link" >>"$STATE_DIR/s3-test-pass.log" 2>/dev/null || true
+  # R116: world-readable (the live-attach-mode pattern) so the tray can
+  # count the streak without root.
+  chmod 0644 "$STATE_DIR/s3-test-pass.log" 2>/dev/null || true
   wr_note "PASS: card alive after S3 (vendor=$_v link=$_link)"
   exit 0
 fi
@@ -15281,6 +15306,8 @@ if command -v notify-send >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1;
   done
 fi
 printf '%s FAIL vendor=%s\n' "$(date -Is 2>/dev/null || date)" "${_v:-none}" >>"$STATE_DIR/s3-test-pass.log" 2>/dev/null || true
+# R116: world-readable (the tray streak counter).
+chmod 0644 "$STATE_DIR/s3-test-pass.log" 2>/dev/null || true
 wr_note "FAIL: card still dead after S3 (vendor=${_v:-none})"
 exit 1
 S3EOF
@@ -15410,9 +15437,18 @@ s3_reset_test() {
   install_s3_reset_worker
   say
   note "The host will SUSPEND TO RAM for ~${VFIO_S3_WAKE_SECS:-10}s NOW, then wake and probe the card."
-  if ! prompt_yn "Run the S3 cycle now?" Y "S3 test"; then
-    note "Cancelled."
-    return 0
+  # R117: skip the interactive confirm when stdin is NOT a tty (pkexec from
+  # the tray: the tray's own dialog already asked; a read with no terminal
+  # EOFs into a silent cancel that returned 0 — the tray showed a FALSE
+  # "PASS" while no cycle ever ran). A genuine cancel returns 1 — it can
+  # never masquerade as a PASS.
+  if [[ -t 0 ]]; then
+    if ! prompt_yn "Run the S3 cycle now?" Y "S3 test"; then
+      note "Cancelled."
+      return 1
+    fi
+  else
+    note "(non-interactive run — the confirm is skipped; the caller's dialog already asked)"
   fi
   local _rc=0
   "$S3_RESET_WORKER" manual || _rc=$?
@@ -16693,6 +16729,22 @@ def binding_dynamic():
     except Exception:
         return False
 
+def s3_streak():
+    # R116: the trailing PASS streak in the (world-readable) manual test
+    # log — a FAIL resets it (the CLI's own _s3_pass_count logic). Best-
+    # effort: 0 on any read/parse miss.
+    try:
+        n = 0
+        with open("/var/lib/vfio-dynamic/s3-test-pass.log") as f:
+            for line in reversed(f.read().splitlines()):
+                if "FAIL" in line:
+                    break
+                if "PASS" in line:
+                    n += 1
+        return n
+    except Exception:
+        return 0
+
 def do_s3_toggle():
     # R112: the state-aware S3 toggle (the maintenance pattern). Enable runs
     # --s3-reset-on — the 5/5 gate refuses unless 5 consecutive passing
@@ -16754,8 +16806,8 @@ def do_s3_toggle():
         notify("VFIO S3", "Ran but the state did not change. Check: journalctl -t vfio-dynamic (s3reset).", "critical")
     else:
         notify("VFIO S3",
-               "Refused (rc=%s) — the 5/5 manual protocol gate: run 5 passing\n"
-               "'S3 test one cycle' runs first (a FAIL resets the streak)." % rc, "critical")
+               "Refused (rc=%s) — streak %s/5 (the 5/5 manual protocol gate): run 5 passing\n"
+               "'S3 test one cycle' runs after full use-and-shutdown cycles (a FAIL resets the streak)." % (rc, s3_streak()), "critical")
 
 def do_s3_test():
     # R112: ONE manual S3 cycle from the tray — the strong confirm says the
@@ -16777,10 +16829,11 @@ def do_s3_test():
     except Exception as e:
         notify("VFIO S3", "Failed to launch pkexec: %s" % e, "critical")
         return
+    # R116: the streak is IN the notification — no CLI round-trip needed.
     if rc == 0:
-        notify("VFIO S3", "PASS — the card is alive after the S3 cycle. Check the streak: vfio --s3-reset-on says how many of 5.")
+        notify("VFIO S3", "PASS — the card is alive after the S3 cycle. Streak: %s/5 (5 consecutive passes unlock the automatic cycle)." % s3_streak())
     else:
-        notify("VFIO S3", "FAIL (rc=%s) — the card did not answer after the cycle; see journalctl -t vfio-dynamic (s3reset)." % rc, "critical")
+        notify("VFIO S3", "FAIL (rc=%s) — the card did not answer after the cycle; streak reset to %s/5. See: journalctl -t vfio-dynamic (s3reset)." % (rc, s3_streak()), "critical")
 
 def show_status():
     try:
@@ -16976,7 +17029,12 @@ def main():
             tray.setToolTip(tray.toolTip() + "\n⚠ ReBAR ON — AMD display will go black (add amdgpu.rebar=0)")
         toggle_act.setText("Toggle hotplug (currently %s)" % m.upper())
         maint_act.setText("Maintenance mode (currently %s)" % ("ON" if maintenance_active() else "OFF"))
-        s3_act.setText("S3 reset cycle (currently %s)" % ("ON" if s3_enabled() else "OFF"))
+        # R116: while OFF the label shows the PROGRESS toward the gate.
+        if s3_enabled():
+            s3_act.setText("S3 reset cycle (currently ON)")
+        else:
+            _streak = s3_streak()
+            s3_act.setText("S3 reset cycle (currently OFF%s)" % ("" if _streak == 0 else " — streak %s/5" % _streak))
         # R113: the tooltip tells the WHOLE story (hotplug + maintenance + S3)
         # so the two toggles can never be confused.
         if s3_enabled():

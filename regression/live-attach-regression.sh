@@ -2942,6 +2942,22 @@ if grep -Fq '_st="$(timeout' "$VFIO_SCRIPT" 2>/dev/null; then
 else
   printf 'PASS: R106 no unpinned domstate capture remains\n'
 fi
+# --- R107: the tray has NO Quit entry (a quit that never comes back is a trap) ---
+_tray_block="$(sed -n '/write_file_atomic "\$LIVE_ATTACH_TRAY" 0755 "root:root" <<.TRAYEOF./,/^TRAYEOF$/p' "$VFIO_SCRIPT")"
+if printf '%s\n' "$_tray_block" | grep -Fq 'addAction("Quit")'; then
+  printf 'FAIL: R107 the tray still has a Quit entry (users think it comes back — it does not)\n' >&2
+  record_failure "R107 the tray has no Quit entry"
+else
+  printf 'PASS: R107 the tray has no Quit entry\n'
+fi
+assert_contains_text \
+  "R107 the tray menu keeps its real actions (Toggle hotplug)" \
+  'menu.addAction("Toggle hotplug")' \
+  "$_tray_block"
+assert_contains_text \
+  "R107 the tray menu keeps its real actions (Maintenance mode)" \
+  'menu.addAction("Maintenance mode…")' \
+  "$_tray_block"
 assert_contains_file \
   "R106 the maintenance/vm-stop state gates are locale-pinned" \
   'LC_ALL=C timeout 10 virsh -c qemu:///system domstate "$_dom"' \

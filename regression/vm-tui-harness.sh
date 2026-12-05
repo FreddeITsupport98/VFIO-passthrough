@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vm-tui-harness.sh — the consolidated R82-R106 validation suite for the
+# vm-tui-harness.sh — the consolidated R82-R107 validation suite for the
 # built-in VM manager, the Looking Glass integration, and the debug
 # windows (relocated into the repo at R95 after /tmp wiped the scratch
 # harness TWICE in one arc; the scratch dir is now a per-run mktemp).
@@ -63,6 +63,8 @@
 #      size resolution; the functional three-mode unit).
 #   31. (R106) every domstate capture is locale-pinned (the Swedish-virsh
 #      fix; the no-unpinned-capture guard).
+#   32. (R107) the tray applet has no Quit entry + the whole generated
+#      applet passes a python parse check.
 # Scratch: a per-run mktemp dir (cleaned on exit); zero host side effects.
 set -uo pipefail
 
@@ -1128,6 +1130,27 @@ if [[ "$_n_pinned" == "3" ]]; then
 else
   printf 'FAIL: 31c expected 3 pinned domstate gates, saw %s\n' "$_n_pinned" >&2; FAIL=$((FAIL+1)); FAILED+=("31c three pinned gates")
 fi
+
+# 32 (R107): the tray applet has NO Quit entry — a Quit that only comes back
+# at the next Plasma login is a trap (the live report: "user thinks it will
+# be back but wont"). Also: the whole generated applet now passes a python
+# PARSE check (py_compile) — the first time the full applet is syntax-
+# validated in the suite.
+_tray_h="$(sed -n '/write_file_atomic "\$LIVE_ATTACH_TRAY" 0755 "root:root" <<.TRAYEOF./,/^TRAYEOF$/p' "$REPO/vfio.sh" | sed '1d;$d')"
+if printf '%s\n' "$_tray_h" | grep -Fq 'addAction("Quit")'; then
+  printf 'FAIL: 32a the tray still has a Quit entry\n' >&2; FAIL=$((FAIL+1)); FAILED+=("32a no tray Quit entry")
+else
+  printf 'PASS: 32a the tray has no Quit entry\n'; PASS=$((PASS+1))
+fi
+printf '%s\n' "$_tray_h" >"$H/tray.py"
+if python3 -m py_compile "$H/tray.py" 2>/dev/null; then
+  printf 'PASS: 32b the generated tray applet is valid python (py_compile)\n'; PASS=$((PASS+1))
+else
+  printf 'FAIL: 32b the generated tray applet failed py_compile\n' >&2; FAIL=$((FAIL+1)); FAILED+=("32b tray py_compile")
+fi
+rm -f "${H}/tray.pyc" "$H/__pycache__" -r 2>/dev/null || true
+ck_grep "32c the tray menu keeps its real actions (Toggle hotplug)" 'menu.addAction("Toggle hotplug")' "$H/tray.py"
+ck_grep "32d the tray menu keeps its real actions (Maintenance mode)" 'menu.addAction("Maintenance mode…")' "$H/tray.py"
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"

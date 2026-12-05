@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R106 — bumped on every change; the full history is in changelog.md.
+# Revision: R107 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -910,7 +910,16 @@ SCRIPT_NAME="$(basename "$0")"
 # were the ONLY unpinned domstate calls in the whole script (the established
 # discipline, R77's lesson), now enforced by a regression guard that fails on
 # any future unpinned domstate capture.
-SCRIPT_REVISION="R106"
+# R107 (the user request: "can you make tray icon not have \"exit\" user
+# thinks it will be back but wont"): the tray applet's Quit entry is GONE.
+# A Quit that only comes back at the next Plasma login (or a manual relaunch)
+# is a trap — users clicked it expecting the icon to return. The menu now
+# ends after the ReBAR banner (Toggle hotplug / Status… / Maintenance
+# mode… / the conditional warning) — nothing exits the applet. Real exits
+# if ever genuinely needed: the installer itself (pkill + relaunch on
+# regenerate), or pkill -f 'python3 /usr/local/bin/vfio-hotplug-tray' —
+# the autostart entry brings it back at the next login either way.
+SCRIPT_REVISION="R107"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -16517,9 +16526,11 @@ def main():
     rebar_warn_act = menu.addAction("⚠ ReBAR is ON — AMD display will go black")
     rebar_warn_act.triggered.connect(show_rebar_warning)
     rebar_warn_act.setVisible(False)
-    menu.addSeparator()
-    quit_act = menu.addAction("Quit")
-    quit_act.triggered.connect(app.quit)
+    # R107: deliberately NO separator + Quit entry — a Quit that only comes
+    # back at the next Plasma login is a trap (users clicked it expecting
+    # the icon to return). The applet lives until the installer regenerates
+    # it (pkill + relaunch) or the session ends. To exit by hand:
+    #   pkill -f 'python3 /usr/local/bin/vfio-hotplug-tray'
     status_act.triggered.connect(show_status)
     maint_act.triggered.connect(do_maintenance)
     toggle_act.triggered.connect(do_toggle)

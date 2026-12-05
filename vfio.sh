@@ -1062,7 +1062,7 @@ SCRIPT_NAME="$(basename "$0")"
 # from the health-FAIL's 1), and both the CLI and the tray distinguish
 # them — a failed suspend reports "the cycle could not run" with the
 # streak UNCHANGED, never "the card did not answer".
-SCRIPT_REVISION="R121"
+SCRIPT_REVISION="R122"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -15280,6 +15280,9 @@ if [[ "$_last" =~ ^[0-9]+$ ]] && (( _now - _last < 600 )); then
   exit 0
 fi
 printf '%s\n' "$_now" >"$STATE_DIR/s3-reset-last.ts" 2>/dev/null || true
+# R122: world-readable (the pass-log pattern) so the tray can compute the
+# next-eligible time without root.
+chmod 0644 "$STATE_DIR/s3-reset-last.ts" 2>/dev/null || true
 
 # 4. Preflight: deep sleep must be SELECTED (s2idle does not cut slot power).
 if [[ -r /sys/power/mem_sleep ]]; then
@@ -15510,6 +15513,21 @@ s3_reset_toggle() {
   return 0
 }
 
+# R122: when the worker's 600s cooldown allows the next manual test — prints
+# "HH:MM" (local time) from the cooldown stamp, nothing when no cooldown is
+# active. The stamp is world-readable (the pass-log pattern), so this needs
+# no root; used by the PASS/SKIPPED lines so the operator never has to guess
+# the 10-minute window.
+_s3_next_eligible() {
+  local _sd="${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic}" _ts _rem
+  [[ -r "$_sd/s3-reset-last.ts" ]] || return 0
+  _ts="$(cat "$_sd/s3-reset-last.ts" 2>/dev/null || echo 0)"
+  [[ "$_ts" =~ ^[0-9]+$ ]] || return 0
+  _rem=$(( _ts + 600 - $(date +%s) ))
+  (( _rem > 0 )) || return 0
+  date -d "@$(( _ts + 600 ))" +%H:%M 2>/dev/null || printf '%ss more' "$_rem"
+}
+
 # R103: ONE manual S3 cycle + the post-resume health check (no VM involved).
 # The host sleeps ~10s NOW — run it deliberately. PASS/FAIL is recorded and
 # counts toward the 5/5 gate for --s3-reset-on.
@@ -15538,12 +15556,14 @@ s3_reset_test() {
   local _rc=0
   "$S3_RESET_WORKER" manual || _rc=$?
   say
-  local _passes
+  local _passes _next
   _passes="$(_s3_pass_count)"
+  _next="$(_s3_next_eligible)"
   if (( _rc == 0 )); then
     # R121: the PASS line now says exactly what to do next — the state-aware
     # instruction on every cycle (the live report: "it says 1/5 done should i
     # do 4 times more?" — the answer belongs IN the output, not in a manual).
+    # R122: plus WHEN the next test is possible (the cooldown window).
     if (( _passes >= 5 )); then
       say "✔ PASS — 5/5 COMPLETE: enable the automatic cycle now (sudo $SCRIPT_NAME --s3-reset-on, or the tray's 'S3 reset cycle')."
     else
@@ -15551,10 +15571,16 @@ s3_reset_test() {
       note "Each pass: start the VM, use it, shut it down FROM INSIDE Windows, then run the test again."
       note "(A FAIL resets the streak to 0; the worker's cooldown blocks a re-run within 10 minutes.)"
     fi
+    if [[ -n "$_next" ]]; then
+      note "Next test possible at ${_next}."
+    fi
   elif (( _rc == 3 )); then
     say "• SKIPPED (worker rc=3) — the cycle did NOT run (cooldown or an active maintenance session)."
     note "The streak is UNCHANGED (${_passes}/5) — NO pass was recorded. Wait for the cooldown (10 min"
     note "between cycles) / leave maintenance mode, then re-run the test."
+    if [[ -n "$_next" ]]; then
+      note "Next test possible at ${_next}."
+    fi
   elif (( _rc == 2 )); then
     say "✖ The S3 cycle could NOT RUN (worker rc=2) — the suspend was refused or the cycle aborted BEFORE the card was probed."
     note "The streak is UNCHANGED (${_passes}/5) — there was no card verdict. See: journalctl -t vfio-dynamic | grep s3reset"
@@ -16870,6 +16896,21 @@ def s3_streak():
     except Exception:
         return 0
 
+def s3_next_eligible():
+    # R122: when the worker's 10-minute cooldown allows the next manual test
+    # ("HH:MM", local time), from the world-readable cooldown stamp; empty
+    # when no cooldown is active. Used by the PASS/SKIPPED popups so the
+    # operator never has to guess the window.
+    try:
+        import time
+        with open("/var/lib/vfio-dynamic/s3-reset-last.ts") as f:
+            ts = int(f.read().strip())
+        if ts + 600 > int(time.time()):
+            return time.strftime("%H:%M", time.localtime(ts + 600))
+    except Exception:
+        pass
+    return ""
+
 def do_s3_toggle():
     # R112: the state-aware S3 toggle (the maintenance pattern). Enable runs
     # --s3-reset-on — the 5/5 gate refuses unless 5 consecutive passing
@@ -16967,9 +17008,14 @@ def do_s3_test():
         if n >= 5:
             notify("VFIO S3", "PASS — the card is alive after the S3 cycle. 5/5 COMPLETE: enable the automatic S3 reset cycle now (this menu → 'S3 reset cycle').")
         else:
-            notify("VFIO S3", "PASS — the card is alive after the S3 cycle. Streak: %s/5 — do it %d more time(s): start the VM, use it, shut it down FROM INSIDE Windows, then run 'S3 test one cycle' again. (A FAIL resets the streak to 0; at 5/5 the 'S3 reset cycle' toggle unlocks.)" % (n, 5 - n))
+            # R122: append WHEN the next test is possible (the cooldown).
+            nxt = s3_next_eligible()
+            extra = (" Next test possible at %s." % nxt) if nxt else ""
+            notify("VFIO S3", "PASS — the card is alive after the S3 cycle. Streak: %s/5 — do it %d more time(s): start the VM, use it, shut it down FROM INSIDE Windows, then run 'S3 test one cycle' again. (A FAIL resets the streak to 0; at 5/5 the 'S3 reset cycle' toggle unlocks.)%s" % (n, 5 - n, extra))
     elif rc == 3:
-        notify("VFIO S3", "The S3 cycle was SKIPPED — no pass recorded, the streak stays %s/5. (The last cycle ran less than 10 minutes ago, or a maintenance session is active.) Wait a bit / leave maintenance, then run the test again." % s3_streak())
+        nxt = s3_next_eligible()
+        extra = (" Next test possible at %s." % nxt) if nxt else ""
+        notify("VFIO S3", "The S3 cycle was SKIPPED — no pass recorded, the streak stays %s/5. (The last cycle ran less than 10 minutes ago, or a maintenance session is active.) Wait a bit / leave maintenance, then run the test again.%s" % (s3_streak(), extra))
     elif rc == 2:
         notify("VFIO S3", "The S3 cycle could NOT RUN — the suspend was refused (no card verdict; the streak is unchanged). Common causes: masked targets (sudo systemctl unmask sleep.target suspend.target), an anti-sleep tool's AllowSuspend=no drop-in or polkit deny rule, or a boot service re-applying either at every boot. See: journalctl -t vfio-dynamic | grep s3reset", "critical")
     else:

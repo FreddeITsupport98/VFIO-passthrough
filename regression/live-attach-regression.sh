@@ -3204,6 +3204,27 @@ assert_contains_file \
   "R121 the tray maps rc=3 to SKIPPED (streak unchanged)" \
   'The S3 cycle was SKIPPED — no pass recorded' \
   "$VFIO_SCRIPT"
+# --- R122: the next-eligible time in the popups + CLI (no guessing the window) ---
+assert_contains_file \
+  "R122 the worker makes the cooldown stamp world-readable (the tray pattern)" \
+  'chmod 0644 "$STATE_DIR/s3-reset-last.ts"' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R122 the CLI next-eligible helper is defined" \
+  '_s3_next_eligible()' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R122 the CLI prints the next-eligible time after a PASS and a SKIP" \
+  'Next test possible at ${_next}.' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R122 the tray computes the next-eligible time from the cooldown stamp" \
+  'def s3_next_eligible():' \
+  "$VFIO_SCRIPT"
+assert_contains_file \
+  "R122 the tray popups carry the next-eligible time" \
+  'Next test possible at %s.' \
+  "$VFIO_SCRIPT"
 assert_contains_text \
   "R107 the tray menu keeps its real actions (Toggle hotplug)" \
   'menu.addAction("Toggle hotplug")' \

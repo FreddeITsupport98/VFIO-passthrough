@@ -3,14 +3,15 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R118 — bumped on every change; the full history is in changelog.md.
+# Revision: R124 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
 # - Prefer PCI addresses (BDF) over vendor:device IDs to avoid repeated-ID traps.
 #   Example: BOTH AMD HDMI audio controllers can share the same PCI ID (1002:ab28).
 # - Optional driver blacklisting (explicit user choice).
-# - Adaptive kernel IOMMU params (intel_iommu=on vs amd_iommu=on).
+# - Adaptive kernel IOMMU params (intel_iommu=on on Intel; none on AMD — R124:
+#   amd_iommu=on is not a kernel option and the AMD IOMMU is default-on).
 # - Optional user-systemd unit to force the host default audio sink after login.
 #
 # “Bulletproof” behaviors:
@@ -1062,7 +1063,42 @@ SCRIPT_NAME="$(basename "$0")"
 # from the health-FAIL's 1), and both the CLI and the tray distinguish
 # them — a failed suspend reports "the cycle could not run" with the
 # streak UNCHANGED, never "the card did not answer".
-SCRIPT_REVISION="R123"
+# R124 (the live SparkyLinux 9 chroot log dive — "look into chroot to nvme and
+# see logs why gpu passthrough failed"): THREE GRUB-cmdline-layer root causes
+# found in the installed system's journal; the first one IS the failure the
+# user saw ("passthrough failed" = every script-configured boot was a total
+# black screen):
+# (1) QUOTED CMDLINE GROUP = DEAD MODULE. The user's GRUB_CMDLINE_LINUX_DEFAULT
+#     contained a single-quoted parameter group ('amdgpu.runpm=0 ... splash')
+#     inside the double-quoted shell value; the wizard preserved it and
+#     appended its own params after it. GRUB passes the quoted region to the
+#     kernel as ONE argument and the kernel parser keeps it as ONE parameter:
+#     amdgpu.runpm received the WHOLE quoted string as its value -> invalid
+#     value -> amdgpu FAILED TO LOAD ("amdgpu: '0 consoleblank=0 ... splash'
+#     invalid for parameter 'runpm'", 4 attempts/boot, ZERO amdgpu init
+#     lines) -> the HOST GPU (RX 6500 @ 0000:06:00.0) never initialized ->
+#     SDDM started but the greeter never rendered -> total black screen
+#     (video=efifb:off + initcall_blacklist=sysfb_init leave no console
+#     either). Fixes: sanitize_cmdline_quotes + grub_read_cmdline_sanitized
+#     dequote every edit path (with a LOUD note), grub_write_cmdline_in_place
+#     gains a hard no-quotes gate, and the dedup heals for free
+#     (add_param_once now sees the dequoted amdgpu.runpm=0 — R123 had
+#     duplicated it because the quoted copy was invisible to the token
+#     match). grub_has_vfio_params + the BLS/reset paths dequote too.
+# (2) amd_iommu=on IS NOT A KERNEL OPTION. Every kernel logs
+#     "AMD-Vi: Unknown option - 'on'" and ignores it (valid: off,
+#     force_isolation). AMD-Vi is ON BY DEFAULT with an IVRS table (verified
+#     live: full /sys/kernel/iommu_groups on a zero-param boot). cpu_iommu_
+#     param() now returns EMPTY on AMD, the add-loops skip empty values, the
+#     BLS/verify checks stop demanding a param that must not exist, and
+#     --reset still strips legacy amd_iommu=on values from older installs.
+# (3) THE INTERACTIVE AMD PROMPTS BYPASSED THE NAVI-48 GATE: the auto path
+#     skips vfio-pci.disable_idle_d3=1 for RX 9070 / RDNA4 (device 7550), but
+#     all THREE interactive prompt paths (GRUB, /etc/kernel/cmdline, per-boot-
+#     entry new_opts) added it unconditionally (the live cmdline carried it
+#     despite the gate). All three now honor _should_add_disable_idle_d3;
+#     --amd-disable-idle-d3 still forces it.
+SCRIPT_REVISION="R124"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -4608,6 +4644,10 @@ grub_cmdline_value() {
 grub_has_vfio_params() {
   local cmd
   cmd="$(grub_cmdline_value 2>/dev/null || true)"
+  # R124: dequote before matching — a quoted group hides its tokens from the
+  # regex below (params inside quotes never take effect at boot, so they
+  # must not count as "present" either).
+  cmd="$(sanitize_cmdline_quotes "$cmd")"
   [[ -n "$cmd" ]] || return 1
   grep -Eq '(^|[[:space:]])(amd_iommu=on|intel_iommu=on|iommu=pt|pcie_acs_override=[^[:space:]]+)([[:space:]]|$)' <<<"$cmd"
 }
@@ -5251,7 +5291,8 @@ usb_health_check() {
 iommu_enabled_or_die() {
   # Best-effort check that IOMMU groups exist on this boot.
   # This requires both firmware support (VT-d / AMD-Vi) and
-  # correct kernel parameters (intel_iommu=on or amd_iommu=on).
+  # on Intel the intel_iommu=on kernel parameter (AMD-Vi is default-on —
+  # R124: amd_iommu=on is not a kernel option).
   if [[ -d /sys/kernel/iommu_groups ]]; then
     local d
     for d in /sys/kernel/iommu_groups/*; do
@@ -5266,7 +5307,7 @@ iommu_enabled_or_die() {
   hdr "IOMMU required for GPU passthrough"
   note "No active IOMMU groups were detected under /sys/kernel/iommu_groups."
   note "This usually means VT-d (Intel) or IOMMU/AMD-Vi (AMD) is disabled in firmware, or kernel parameters are missing."
-  note "Enable IOMMU in BIOS/UEFI and ensure kernel parameters like 'intel_iommu=on iommu=pt' or 'amd_iommu=on iommu=pt' are set."
+  note "Enable IOMMU in BIOS/UEFI and ensure kernel parameters are set: 'intel_iommu=on iommu=pt' on Intel, 'iommu=pt' on AMD (AMD-Vi is on by default; do NOT add amd_iommu=on — the kernel logs 'AMD-Vi: Unknown option' and ignores it)."
   die "IOMMU must be enabled before running this VFIO GPU passthrough setup."
 }
 
@@ -6409,7 +6450,12 @@ detect_existing_vfio_report() {
         fi
 
         local -a missing=()
-        if ! grep -qwE 'amd_iommu=on|intel_iommu=on' <<<"$opts"; then
+        local _iommu_on_param
+        _iommu_on_param="$(cpu_iommu_param)"
+        # R124: on AMD there is NO valid amd_iommu=on option (the kernel logs
+        # "AMD-Vi: Unknown option - 'on'" and the IOMMU is default-on), so
+        # only Intel systems are expected to carry an iommu-on param.
+        if [[ -n "$_iommu_on_param" ]] && ! grep -qwE 'amd_iommu=on|intel_iommu=on' <<<"$opts"; then
           missing+=("iommu_on")
         fi
         if ! grep -qw "iommu=pt" <<<"$opts"; then
@@ -8158,22 +8204,33 @@ EOF
 # ---------------- GRUB / kernel params ----------------
 
 cpu_iommu_param() {
+  # R124: AMD returns EMPTY. `amd_iommu=on` is NOT a valid kernel option: the
+  # AMD-Vi parser only accepts `off` and `force_isolation` (fullflush /
+  # force_enable are long gone), and every kernel rejects the rest with
+  #   AMD-Vi: Unknown option - 'on'
+  # (observed live on SparkyLinux 9 / Debian kernel 7.3.6; harmless-looking
+  # noise — the option never did anything). The AMD IOMMU is enabled BY
+  # DEFAULT whenever the firmware exposes an IVRS table (verified live:
+  # /sys/kernel/iommu_groups fully populated on a boot with NO amd_iommu=
+  # param at all), so the only param this script needs on AMD is iommu=pt
+  # (added unconditionally by every caller). intel_iommu=on stays for Intel —
+  # it is a REAL, honored option there (Intel IOMMU was historically
+  # default-off). Callers MUST skip empty values (R124: the
+  # grub_add_kernel_params / systemd_boot_add_kernel_params loops filter "").
   if command -v lscpu >/dev/null 2>&1; then
     if lscpu | grep -qi 'GenuineIntel'; then
       echo "intel_iommu=on"
       return 0
     fi
     if lscpu | grep -qi 'AuthenticAMD'; then
-      echo "amd_iommu=on"
       return 0
     fi
   fi
   # fallback
   if grep -qi 'GenuineIntel' /proc/cpuinfo 2>/dev/null; then
     echo "intel_iommu=on"
-  else
-    echo "amd_iommu=on"
   fi
+  # AMD (or unknown non-Intel): no param — AMD-Vi is on by default.
 }
 
 grub_get_key() {
@@ -8212,6 +8269,87 @@ grub_read_cmdline() {
   fi
 }
 
+# R124: QUOTE-BLIND GRUB CMDLINE FIX (root-caused live on SparkyLinux 9 /
+# Debian "forky", kernel 7.3.6): a GRUB_CMDLINE_LINUX(_DEFAULT) value that
+# contains a QUOTED parameter group (observed live: single quotes pasted
+# inside the double-quoted shell value —
+#   GRUB_CMDLINE_LINUX_DEFAULT="'amdgpu.runpm=0 ... quiet splash'"
+# ) is NOT a parameter list to the kernel. GRUB hands the quoted region to
+# the kernel as ONE argument, and the kernel cmdline parser (lib/cmdline.c,
+# next_arg) keeps a quoted token as ONE parameter: every parameter inside
+# the quotes LOSES its effect, and the first "module.param=..." inside gets
+# the WHOLE quoted string as its value. When that param exists
+# (amdgpu.runpm) the value fails validation and the ENTIRE MODULE FAILS TO
+# LOAD (live journal, four attempts per boot):
+#   amdgpu: `0 consoleblank=0 snd_hda_intel.power_save=0 pcie_aspm=off
+#            usbcore.autosuspend=-1 quiet splash' invalid for parameter `runpm'
+#   (systemd-modules-load: Failed to insert module 'amdgpu': Invalid argument)
+# With amdgpu dead the HOST GPU never initialized -> SDDM started but the
+# greeter never rendered -> TOTAL black screen (the wizard's own
+# video=efifb:off + initcall_blacklist=sysfb_init leave no text console
+# either) -> black-screen power-cycle boots; every boot with the user's
+# unquoted cmdline worked. The script's own safety nets could NOT catch it:
+# bash -n / grub-script-check pass — the file is syntactically valid, only
+# the KERNEL semantics break. Kernel cmdline params are plain printable
+# tokens; a GRUB_CMDLINE value NEVER legitimately contains quote characters,
+# so they are stripped unconditionally.
+sanitize_cmdline_quotes() {
+  local cmdline="$1"
+  if [[ "$cmdline" == *\"* || "$cmdline" == *\'* ]]; then
+    cmdline="${cmdline//\"/}"
+    cmdline="${cmdline//\'/}"
+    printf '%s' "$(printf '%s' "$cmdline" | tr -s '[:blank:]' ' ')"
+  else
+    printf '%s' "$cmdline"
+  fi
+}
+
+# R124: collapse exact duplicate tokens (keeping the FIRST occurrence).
+# R123's quote-blind dedup could leave a param twice on the cmdline: a quoted
+# amdgpu.runpm=0 was invisible to add_param_once's token match, so the wizard
+# appended a second copy after the quoted group. Harmless to the kernel (the
+# last same-value assignment wins) but confusing to read — collapse it so the
+# repaired cmdline is also CLEAN.
+dedupe_cmdline_tokens() {
+  local cmdline="$1"
+  local out="" tok
+  local -A _seen=()
+  local IFS=$' \t\n'
+  for tok in $cmdline; do
+    [[ -n "$tok" ]] || continue
+    [[ -n "${_seen[$tok]+x}" ]] && continue
+    _seen[$tok]=1
+    out+="${out:+ }$tok"
+  done
+  printf '%s' "$(trim "$out")"
+}
+
+# R124: read + dequote helper for every EDIT path. Emits a LOUD note (on
+# stderr — this runs inside command substitution, and note() prints to
+# stdout) when the stored cmdline contained quotes, so the operator
+# understands the file is being REPAIRED, not silently rewritten. Dequoting
+# ALSO fixes the quote-blind dedup (see dedupe_cmdline_tokens) and collapses
+# the duplicates R123 left behind.
+grub_read_cmdline_sanitized() {
+  local key="$1"
+  local current cleaned
+  current="$(grub_read_cmdline "$key")"
+  cleaned="$(sanitize_cmdline_quotes "$current")"
+  cleaned="$(dedupe_cmdline_tokens "$cleaned")"
+  if [[ "$cleaned" != "$current" ]]; then
+    {
+      note "R124: ${key} contains a QUOTED parameter group (embedded ' or \" characters)."
+      note "      The kernel parses a quoted group as ONE argument: the params inside lose"
+      note "      their effect and the first module.param receives the whole string as its"
+      note "      value, which can make the module FAIL TO LOAD (observed live: amdgpu:"
+      note "      '...' invalid for parameter 'runpm' -> amdgpu never loads -> no host GPU"
+      note "      -> black screen at the display manager). Removing the quotes so every"
+      note "      parameter works as intended."
+    } >&2
+  fi
+  printf '%s' "$cleaned"
+}
+
 grub_write_cmdline_in_place() {
   # Modify ONLY the existing cmdline line. Do not add new lines.
   local key="$1" new_cmdline="$2"
@@ -8223,6 +8361,16 @@ grub_write_cmdline_in_place() {
   # Ensure it's a single line number.
   if grep -nE "^${key}=" /etc/default/grub | cut -d: -f1 | wc -l | grep -qv '^1$'; then
     die "Multiple ${key}= lines found; refusing to edit ambiguously."
+  fi
+
+  # R124 SAFETY 0: a kernel cmdline value must NEVER contain quote characters.
+  # The kernel parser treats a quoted region as ONE argument (see
+  # sanitize_cmdline_quotes) — the live black-screen root cause. Every read
+  # path dequotes via grub_read_cmdline_sanitized / sanitize_cmdline_quotes;
+  # this hard gate guarantees no code path (current or future) can ever write
+  # a quoted group back into /etc/default/grub.
+  if [[ "$new_cmdline" == *\"* || "$new_cmdline" == *\'* ]]; then
+    die "Refusing to write a QUOTED kernel cmdline to /etc/default/grub (quotes make the kernel treat the group as one argument and can fail module loads — the R124 black-screen root cause). Internal bug — please report."
   fi
 
   if (( DRY_RUN )); then
@@ -10306,7 +10454,9 @@ reset_systemd_boot_entries() {
   for _entry in "${_entries[@]}"; do
     _scanned=$((_scanned + 1))
     _opts="$(grep -m1 -E '^options[[:space:]]+' "$_entry" 2>/dev/null | sed -E 's/^options[[:space:]]+//')"
-    _opts="$(trim "${_opts:-}")"
+    # R124: dequote — BLS options obey the same kernel parsing rules (a
+    # quoted group = one dead argument).
+    _opts="$(sanitize_cmdline_quotes "$(trim "${_opts:-}")")"
     [[ -n "$_opts" ]] || continue
     _new="$_opts"
     # Core IOMMU / ACS params
@@ -10393,8 +10543,10 @@ systemd_boot_add_kernel_params() {
     hdr "openSUSE Persistence Check"
     note "Detected /etc/kernel/cmdline on an openSUSE-like system. This is used to generate boot entries (GRUB2-BLS / systemd-boot)."
     
-    local cmdline_content
-    cmdline_content="$(cat /etc/kernel/cmdline)"
+  local cmdline_content
+    # R124: dequote — /etc/kernel/cmdline values obey the same kernel parsing
+    # rules as GRUB_CMDLINE (a quoted group = one dead argument).
+    cmdline_content="$(sanitize_cmdline_quotes "$(cat /etc/kernel/cmdline)")"
     local cmdline_root_tok cmdline_rootflags_tok cmdline_rootfstype_tok cmdline_resume_tok cmdline_machine_id_tok
     cmdline_root_tok="$(cmdline_get_key_value_token "$cmdline_content" "root" 2>/dev/null || true)"
     cmdline_rootflags_tok="$(cmdline_get_key_value_token "$cmdline_content" "rootflags" 2>/dev/null || true)"
@@ -10415,6 +10567,9 @@ systemd_boot_add_kernel_params() {
     
     local p
     for p in "${params_to_add[@]}"; do
+      # R124: cpu_iommu_param() is empty on AMD (default-on IOMMU) — skip
+      # empty params instead of feeding "" to add_param_once.
+      [[ -n "$p" ]] || continue
       new_cmdline="$(add_param_once "$new_cmdline" "$p")"
     done
     new_cmdline="$(append_guest_vfio_ids_with_detect_fallback "$new_cmdline" "/etc/kernel/cmdline (persistence)")"
@@ -10533,7 +10688,15 @@ systemd_boot_add_kernel_params() {
       elif prompt_yn "Add amdgpu.runpm=0, amdgpu.noretry=0, vfio-pci.disable_idle_d3=1, pcie_port_pm=off and amdgpu.rebar=0 to /etc/kernel/cmdline for the AMD guest GPU? (optional workarounds; amdgpu.rebar=0 is recommended)" N "AMD stability workarounds"; then
         new_cmdline="$(add_param_once "$new_cmdline" "amdgpu.runpm=0")"
         new_cmdline="$(add_param_once "$new_cmdline" "amdgpu.noretry=0")"
-        new_cmdline="$(add_param_once "$new_cmdline" "vfio-pci.disable_idle_d3=1")"
+        # R124: honor the Navi-48 gate here too — this interactive prompt used
+        # to add vfio-pci.disable_idle_d3=1 unconditionally, bypassing the
+        # _should_add_disable_idle_d3 skip the auto path applies for RX 9070 /
+        # RDNA4 (device 7550). --amd-disable-idle-d3 still forces it.
+        if _should_add_disable_idle_d3; then
+          new_cmdline="$(add_param_once "$new_cmdline" "vfio-pci.disable_idle_d3=1")"
+        else
+          note "  vfio-pci.disable_idle_d3=1 SKIPPED for RX 9070 / RDNA4 (Navi 48, device 7550): it worsens D3 issues there; the bind script's D0-lock is the correct defense. Use --amd-disable-idle-d3 to force it."
+        fi
         new_cmdline="$(add_param_once "$new_cmdline" "pcie_port_pm=off")"
         if _should_add_amdgpu_rebar; then
           new_cmdline="$(add_param_once "$new_cmdline" "amdgpu.rebar=0")"
@@ -10895,7 +11058,13 @@ systemd_boot_add_kernel_params() {
     elif prompt_yn "Add amdgpu.runpm=0, amdgpu.noretry=0, vfio-pci.disable_idle_d3=1, pcie_port_pm=off and amdgpu.rebar=0 to this boot entry for the AMD guest GPU? (optional workarounds; amdgpu.rebar=0 is recommended)" N "AMD stability workarounds"; then
       new_opts="$(add_param_once "$new_opts" "amdgpu.runpm=0")"
       new_opts="$(add_param_once "$new_opts" "amdgpu.noretry=0")"
-      new_opts="$(add_param_once "$new_opts" "vfio-pci.disable_idle_d3=1")"
+      # R124: honor the Navi-48 gate here too (RX 9070 / RDNA4, device 7550 —
+      # disable_idle_d3 worsens D3 issues there); --amd-disable-idle-d3 forces.
+      if _should_add_disable_idle_d3; then
+        new_opts="$(add_param_once "$new_opts" "vfio-pci.disable_idle_d3=1")"
+      else
+        note "  vfio-pci.disable_idle_d3=1 SKIPPED for RX 9070 / RDNA4 (Navi 48, device 7550): it worsens D3 issues there; the bind script's D0-lock is the correct defense. Use --amd-disable-idle-d3 to force it."
+      fi
       new_opts="$(add_param_once "$new_opts" "pcie_port_pm=off")"
       if _should_add_amdgpu_rebar; then
         new_opts="$(add_param_once "$new_opts" "amdgpu.rebar=0")"
@@ -10949,7 +11118,14 @@ print_manual_iommu_instructions() {
   say "Automatic kernel parameter editing is implemented for GRUB, GRUB2-BLS and systemd-boot on systemd-based systems."
   say "Other boot loaders (for example rEFInd or custom UEFI stubs) are NOT auto-edited by this script."
   say "If you use one of those, you must edit your kernel parameters manually. Add these parameters and then reboot:"
-  say "  $param iommu=pt"
+  # R124: $param is empty on AMD (default-on IOMMU; amd_iommu=on is not a
+  # kernel option) — say so instead of printing a bare "iommu=pt".
+  if [[ -n "$param" ]]; then
+    say "  $param iommu=pt"
+  else
+    say "  iommu=pt"
+    say "  (AMD: the IOMMU is ON BY DEFAULT; do NOT add amd_iommu=on — it is not a kernel option and every kernel rejects it: \"AMD-Vi: Unknown option - 'on'\")"
+  fi
   say "Optional stability workaround for USB/xHCI crashes/freezes (only if needed):"
   say "  usbcore.autosuspend=-1 pcie_aspm=off"
   say "Optional AMD-specific workarounds for PCIe dropouts / reset failures / bus cascades (only if guest GPU is AMD):"
@@ -10998,11 +11174,15 @@ grub_add_kernel_params() {
   key="$(grub_get_key)" || die "Could not find GRUB_CMDLINE_LINUX_DEFAULT or GRUB_CMDLINE_LINUX in /etc/default/grub"
 
   local current new
-  current="$(grub_read_cmdline "$key")"
+  current="$(grub_read_cmdline_sanitized "$key")"
   new="$current"
  
   local p
   for p in "${params_to_add[@]}"; do
+    # R124: cpu_iommu_param() is empty on AMD (default-on IOMMU; amd_iommu=on
+    # is not a kernel option) — skip empty params instead of feeding "" to
+    # add_param_once (an empty pattern would match every cmdline).
+    [[ -n "$p" ]] || continue
     new="$(add_param_once "$new" "$p")"
   done
   new="$(append_guest_vfio_ids_with_detect_fallback "$new" "GRUB kernel cmdline")"
@@ -11111,7 +11291,15 @@ grub_add_kernel_params() {
     elif prompt_yn "Add amdgpu.runpm=0, amdgpu.noretry=0, vfio-pci.disable_idle_d3=1, pcie_port_pm=off and amdgpu.rebar=0 to GRUB kernel parameters for the AMD guest GPU? (optional workarounds; amdgpu.rebar=0 is recommended)" N "AMD stability workarounds"; then
       new="$(add_param_once "$new" "amdgpu.runpm=0")"
       new="$(add_param_once "$new" "amdgpu.noretry=0")"
-      new="$(add_param_once "$new" "vfio-pci.disable_idle_d3=1")"
+      # R124: honor the Navi-48 gate here too — this interactive prompt used
+      # to add vfio-pci.disable_idle_d3=1 unconditionally, bypassing the
+      # _should_add_disable_idle_d3 skip the auto path applies for RX 9070 /
+      # RDNA4 (device 7550). --amd-disable-idle-d3 still forces it.
+      if _should_add_disable_idle_d3; then
+        new="$(add_param_once "$new" "vfio-pci.disable_idle_d3=1")"
+      else
+        note "  vfio-pci.disable_idle_d3=1 SKIPPED for RX 9070 / RDNA4 (Navi 48, device 7550): it worsens D3 issues there; the bind script's D0-lock is the correct defense. Use --amd-disable-idle-d3 to force it."
+      fi
       new="$(add_param_once "$new" "pcie_port_pm=off")"
       if _should_add_amdgpu_rebar; then
         new="$(add_param_once "$new" "amdgpu.rebar=0")"
@@ -27255,7 +27443,7 @@ install_dynamic_binding_from_existing_config() {
   else
     say "What stays unchanged:"
   fi
-  note "  - IOMMU params (amd_iommu=on / intel_iommu=on, iommu=pt)"
+  note "  - IOMMU params (intel_iommu=on on Intel / iommu=pt on AMD — R124)"
   note "  - Optional AMD power-tradeoff params (amdgpu.runpm=0, amdgpu.noretry=0)"
   note "    are left as-is; only the reset-bug-critical pair is ensured (step 4b)"
   note "  - The vfio-bind-selected-gpu.service unit (becomes a no-op at boot in dynamic mode)"
@@ -27452,7 +27640,7 @@ install_dynamic_binding_from_existing_config() {
   # 4. Strip early-binding tokens from the kernel cmdline.
   if [[ -f /etc/kernel/cmdline ]]; then
     local kcur knew
-    kcur="$(cat /etc/kernel/cmdline 2>/dev/null || true)"
+    kcur="$(sanitize_cmdline_quotes "$(cat /etc/kernel/cmdline 2>/dev/null || true)")"
     knew="$(strip_early_binding_tokens "$kcur")"
     knew="$(ensure_amd_reset_bug_params "$knew")"
     apply_binding_cmdline_change "$knew" ""
@@ -27462,7 +27650,7 @@ install_dynamic_binding_from_existing_config() {
     local key current new
     key="$(grub_get_key 2>/dev/null || true)"
     if [[ -n "$key" ]]; then
-      current="$(grub_read_cmdline "$key" 2>/dev/null || true)"
+      current="$(grub_read_cmdline_sanitized "$key" || true)"
       new="$(strip_early_binding_tokens "$current")"
       new="$(ensure_amd_reset_bug_params "$new")"
       if [[ "$(trim "$new")" != "$(trim "$current")" ]]; then
@@ -27735,7 +27923,7 @@ install_early_binding_from_existing_config() {
 
   if [[ -f /etc/kernel/cmdline ]]; then
     local kcur knew
-    kcur="$(cat /etc/kernel/cmdline 2>/dev/null || true)"
+    kcur="$(sanitize_cmdline_quotes "$(cat /etc/kernel/cmdline 2>/dev/null || true)")"
     knew="$kcur"
     if [[ -n "$guest_ids" ]]; then
       knew="$(add_param_once "$knew" "vfio-pci.ids=$guest_ids")"
@@ -27750,7 +27938,7 @@ install_early_binding_from_existing_config() {
     local key current new
     key="$(grub_get_key 2>/dev/null || true)"
     if [[ -n "$key" ]]; then
-      current="$(grub_read_cmdline "$key" 2>/dev/null || true)"
+      current="$(grub_read_cmdline_sanitized "$key" || true)"
       new="$current"
       if [[ -n "$guest_ids" ]]; then
         new="$(add_param_once "$new" "vfio-pci.ids=$guest_ids")"
@@ -31118,7 +31306,7 @@ verify_setup() {
     local key current
     key="$(grub_get_key 2>/dev/null || true)"
     if [[ -n "$key" ]]; then
-      current="$(grub_read_cmdline "$key" 2>/dev/null || true)"
+      current="$(grub_read_cmdline_sanitized "$key" || true)"
       if grep -qw "iommu=pt" <<<"$current"; then
         if (( ENABLE_COLOR )); then
           say "${C_GREEN}✔ OK${C_RESET}: /etc/default/grub contains iommu=pt"
@@ -31191,7 +31379,14 @@ verify_setup() {
           if [[ -n "$eroot" && -n "$eflags" && "$eroot" == "$running_root" && "$eflags" == "$running_rootflags" ]]; then
             matched=1
             say "BLS entry: $(basename "$f")"
-            if grep -qwE 'amd_iommu=on|intel_iommu=on' <<<"$opts" && \
+            local _bls_iommu_param _bls_iommu_ok=1
+            _bls_iommu_param="$(cpu_iommu_param)"
+            # R124: only Intel needs an iommu-on param on the BLS options
+            # (AMD-Vi is default-on; amd_iommu=on is rejected by the kernel).
+            if [[ -n "$_bls_iommu_param" ]] && ! grep -qw "$_bls_iommu_param" <<<"$opts"; then
+              _bls_iommu_ok=0
+            fi
+            if (( _bls_iommu_ok )) && \
                grep -qw "iommu=pt" <<<"$opts" && \
                grep -qw "rd.driver.pre=vfio-pci" <<<"$opts"; then
               if (( ENABLE_COLOR )); then
@@ -31201,9 +31396,9 @@ verify_setup() {
               fi
             else
               if (( ENABLE_COLOR )); then
-                say "${C_YELLOW}WARN${C_RESET}: current BLS options are missing some of: amd_iommu/intel_iommu, iommu=pt, rd.driver.pre=vfio-pci"
+                say "${C_YELLOW}WARN${C_RESET}: current BLS options are missing some of: intel_iommu (Intel only), iommu=pt, rd.driver.pre=vfio-pci"
               else
-                say "WARN: current BLS options are missing some of: amd_iommu/intel_iommu, iommu=pt, rd.driver.pre=vfio-pci"
+                say "WARN: current BLS options are missing some of: intel_iommu (Intel only), iommu=pt, rd.driver.pre=vfio-pci"
               fi
               say "      You may want to re-run the installer on this snapshot to update /etc/kernel/cmdline and BLS entries."
             fi
@@ -32291,7 +32486,7 @@ reset_vfio_all() {
 
     local key current new
     key="$(grub_get_key)" || die "Could not find GRUB_CMDLINE_LINUX(_DEFAULT) in /etc/default/grub"
-    current="$(grub_read_cmdline "$key")"
+    current="$(grub_read_cmdline_sanitized "$key")"
     new="$current"
 
     # Core IOMMU / ACS params
@@ -32344,7 +32539,7 @@ reset_vfio_all() {
     note "Reset mode: removing VFIO-related kernel params from /etc/kernel/cmdline."
     backup_file /etc/kernel/cmdline
     local kcur knew
-    kcur="$(cat /etc/kernel/cmdline 2>/dev/null || true)"
+    kcur="$(sanitize_cmdline_quotes "$(cat /etc/kernel/cmdline 2>/dev/null || true)")"
     knew="$kcur"
     # Core IOMMU / ACS params
     knew="$(remove_param_all "$knew" "amd_iommu=on")"
@@ -33750,10 +33945,10 @@ dynamic is the recommended default for RX 9070 / RDNA4 cards."
   note "IOMMU must be enabled for PCI passthrough to work."
   note "Boot loader detected: ${bl2}"
   if [[ "$bl2" == "grub" ]]; then
-    note "Recommended: YES (adds amd_iommu=on or intel_iommu=on + iommu=pt to GRUB)."
+    note "Recommended: YES (adds intel_iommu=on + iommu=pt on Intel, iommu=pt only on AMD — R124: amd_iommu=on is not a kernel option; AMD-Vi is default-on)."
     note "If you answer NO, passthrough may fail unless you already configured IOMMU another way."
   elif [[ "$bl2" == "systemd-boot" || "$bl2" == "grub2-bls" ]]; then
-    note "Recommended: YES (adds amd_iommu=on or intel_iommu=on + iommu=pt to the Boot Loader Spec entry and /etc/kernel/cmdline)."
+    note "Recommended: YES (adds intel_iommu=on + iommu=pt on Intel, iommu=pt only on AMD — R124: amd_iommu=on is not a kernel option; AMD-Vi is default-on)."
     note "If you answer NO, passthrough may fail unless you already configured IOMMU another way."
   else
     note "Automatic kernel parameter editing is ONLY supported for GRUB and systemd-boot. For ${bl2}, you must add the parameters manually."

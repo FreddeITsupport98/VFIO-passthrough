@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R124 — bumped on every change; the full history is in changelog.md.
+# Revision: R125 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -1098,7 +1098,29 @@ SCRIPT_NAME="$(basename "$0")"
 #     entry new_opts) added it unconditionally (the live cmdline carried it
 #     despite the gate). All three now honor _should_add_disable_idle_d3;
 #     --amd-disable-idle-d3 still forces it.
-SCRIPT_REVISION="R124"
+# R125 (the live report: the tray menu shows "Toggle hotplug (currently
+# O[2MMISMATCH:" — the label is the recognized-mode token and must be
+# on/off/unknown): two parser-facing bugs in the status chain, both root-
+# caused live against the real CLI output:
+# (1) STDOUT POLLUTION IN A VALUE-RETURNING FUNCTION: profile_recognize's
+#     mode-file reconcile note ("MISMATCH: live-attach-mode file says ...")
+#     printed to STDOUT — and live_attach_status captures the function via
+#     $(), so the ANSI-dim-wrapped human note landed INSIDE the machine-
+#     readable `recognized=` value. The tray parser took the first token of
+#     it and rendered it into the menu label. The note now goes to STDERR:
+#     human-visible in interactive runs, invisible to every $() consumer.
+# (2) THE TRAY PARSER TRUSTED THE CLI: read_status() now TOKEN-VALIDATES
+#     every parsed value (on/off/unknown for modes; alive/dead/unknown for
+#     gpu) — a value that is not a known token is discarded and the tray
+#     falls back to the mode file, so no future CLI output regression can
+#     ever mangle the UI again (the R65 log-scanner lesson, parser side).
+# Also fixed while verifying the same output: live_attach_status's
+# xml_has_gpu/gpu_fragment fields read the _LA_REC_* globals — but
+# profile_recognize ran in a command substitution (a SUBSHELL), so the
+# globals never propagated and both fields ALWAYS printed 0 (misleading for
+# the tray + the --json consumers). Both branches (text + JSON) now compute
+# the flags locally from the already-dumped XML + the profile fragment.
+SCRIPT_REVISION="R125"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -14757,7 +14779,14 @@ profile_recognize() {
   fi
   _mode="$(_la_read_mode)"
   if [[ "$_rec" != "unknown" && "$_mode" != "$_rec" ]]; then
-    note "MISMATCH: live-attach-mode file says '$_mode' but VM '$_dom' recognized mode is '$_rec' (live XML is truth). Rewriting the mode file to '$_rec'."
+    # R125: STDERR, never stdout — this function's stdout is its RETURN VALUE
+    # (live_attach_status captures it via $() for the machine-readable
+    # `recognized=` line the tray parses). The note used to print to stdout,
+    # so the ANSI-dim-wrapped text landed INSIDE the recognized value and the
+    # tray rendered it as the menu label ("Toggle hotplug (currently
+    # O[2MMISMATCH:" — the live report). stderr stays human-visible in every
+    # interactive run and invisible to every $() consumer.
+    note "MISMATCH: live-attach-mode file says '$_mode' but VM '$_dom' recognized mode is '$_rec' (live XML is truth). Rewriting the mode file to '$_rec'." >&2
     _la_write_mode "$_rec"
   fi
   printf '%s' "$_rec"
@@ -15944,9 +15973,19 @@ live_attach_status() {
         _vm_is_guest_gpu_vm "$_dom" "$_xml" || continue
         _rec="$(profile_recognize "$_dom" 2>/dev/null || echo unknown)"
         _state="$(LC_ALL=C virsh -c qemu:///system domstate "$_dom" 2>/dev/null || echo unknown)"
+        # R125: compute has_gpu/has_frag locally — profile_recognize ran in a
+        # subshell above, so the _LA_REC_* globals never propagated and the
+        # R44 form always printed 0 here too.
+        local _hgpu=0 _hfrag=0
+        if [[ -n "${GUEST_GPU_BDF:-}" ]] && printf '%s' "$_xml" | _xml_has_gpu_hostdev "${GUEST_GPU_BDF}" 2>/dev/null; then
+          _hgpu=1
+        fi
+        if [[ -s "$(_la_profile_dir "$_dom")/devices/gpu.xml" ]]; then
+          _hfrag=1
+        fi
         if (( _first )); then printf '\n'; _first=0; else printf ',\n'; fi
         printf '    {"domain": "%s", "state": "%s", "recognized": "%s", "xml_has_gpu": %s, "gpu_fragment": %s}' \
-          "$(json_escape "$_dom")" "$(json_escape "$_state")" "$(json_escape "$_rec")" "${_LA_REC_HAS_GPU:-0}" "${_LA_REC_HAS_FRAG:-0}"
+          "$(json_escape "$_dom")" "$(json_escape "$_state")" "$(json_escape "$_rec")" "$_hgpu" "$_hfrag"
       done < <(virsh -c qemu:///system list --all --name 2>/dev/null)
       (( _first )) || printf '\n  '
     fi
@@ -15968,8 +16007,21 @@ live_attach_status() {
       _vm_is_guest_gpu_vm "$_dom" "$_xml" || continue
       _rec="$(profile_recognize "$_dom" 2>/dev/null || echo unknown)"
       _state="$(LC_ALL=C virsh -c qemu:///system domstate "$_dom" 2>/dev/null || echo unknown)"
+      # R125: compute has_gpu/has_frag LOCALLY. The R44 code read the
+      # _LA_REC_* globals — but profile_recognize ran in the command
+      # substitution above (a SUBSHELL), so those globals never propagated
+      # back and both fields always printed 0 (misleading for the tray and
+      # any --json consumer). $_xml is already in hand; the fragment path
+      # mirrors profile_recognize's own _la_profile_dir layout.
+      local _hgpu=0 _hfrag=0
+      if [[ -n "${GUEST_GPU_BDF:-}" ]] && printf '%s' "$_xml" | _xml_has_gpu_hostdev "${GUEST_GPU_BDF}" 2>/dev/null; then
+        _hgpu=1
+      fi
+      if [[ -s "$(_la_profile_dir "$_dom")/devices/gpu.xml" ]]; then
+        _hfrag=1
+      fi
       printf 'vm=%s:%s\n' "$_dom" "$_state"
-      printf '  recognized=%s xml_has_gpu=%s gpu_fragment=%s\n' "$_rec" "${_LA_REC_HAS_GPU:-0}" "${_LA_REC_HAS_FRAG:-0}"
+      printf '  recognized=%s xml_has_gpu=%s gpu_fragment=%s\n' "$_rec" "$_hgpu" "$_hfrag"
     done < <(virsh -c qemu:///system list --all --name 2>/dev/null)
   fi
 }
@@ -16806,6 +16858,17 @@ def read_status():
     # mode_file, gpu, recognized (from the first guest-GPU VM). Best-effort: on
     # any failure falls back to the mode file + gpu_state(). No root needed
     # (--live-attach-status is read-only and reads world-readable files).
+    # R125: HARDENED — every parsed value is now TOKEN-VALIDATED (on/off/
+    # unknown for the modes, alive/dead/unknown for gpu). The live bug: the
+    # CLI's recognized= line carried an ANSI-dim-wrapped human note
+    # (profile_recognize's MISMATCH reconcile note printed to stdout), and
+    # this parser fed its first token straight into the menu label —
+    # "Toggle hotplug (currently O[2MMISMATCH:". A value that is not a known
+    # token is now DISCARDED (the tray falls back to the mode file), so no
+    # future CLI output regression can ever mangle the UI again.
+    def _mode_token(v):
+        v = (v or "").strip()
+        return v if v in ("on", "off", "unknown") else None
     d = {"mode_file": None, "gpu": None, "recognized": None}
     try:
         out = subprocess.check_output([VFIO_BIN, "--live-attach-status"],
@@ -16818,11 +16881,13 @@ def read_status():
     for line in out.splitlines():
         line = line.strip()
         if line.startswith("mode_file="):
-            d["mode_file"] = line.split("=", 1)[1].strip()
+            d["mode_file"] = _mode_token(line.split("=", 1)[1])
         elif line.startswith("gpu="):
-            d["gpu"] = line.split("=", 1)[1].strip()
+            v = line.split("=", 1)[1].strip()
+            d["gpu"] = v if v in ("alive", "dead", "unknown") else None
         elif line.startswith("recognized="):
-            v = line.split("=", 1)[1].split()[0] if line.split("=", 1)[1] else ""
+            rest = line.split("=", 1)[1]
+            v = _mode_token(rest.split()[0]) if rest.split() else None
             if d["recognized"] is None:
                 d["recognized"] = v
     if d["mode_file"] is None:

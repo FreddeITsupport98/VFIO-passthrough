@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R125 — bumped on every change; the full history is in changelog.md.
+# Revision: R126 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -1120,7 +1120,37 @@ SCRIPT_NAME="$(basename "$0")"
 # globals never propagated and both fields ALWAYS printed 0 (misleading for
 # the tray + the --json consumers). Both branches (text + JSON) now compute
 # the flags locally from the already-dumped XML + the profile fragment.
-SCRIPT_REVISION="R125"
+# R126 (the live report: "why it didnt fire after i changed vm name win11 to
+# GAMING" — root-caused from the hook journal + qemu logs): the live-attach
+# per-VM state is keyed by DOMAIN NAME (live-attach-vms + profiles/<dom>/ +
+# the legacy flat live-attach-*.xml symlinks + per-domain stamps), and a
+# `virsh domrename` (or undefine + define under a new name) leaves ALL of it
+# orphaned under the OLD name. The failure was SILENT: the hook's launch
+# gate greps the list for the NEW domain (grep -Fixq "GAMING" vs a list that
+# says "win11"), finds nothing, and logs action=skip-not-attached — the VM
+# carried its stripped/hotplug-on XML through the rename, so the bind-now
+# fallback did not apply either; the helper never launched, the RX 9070
+# stayed on amdgpu, and Windows booted GPU-less with no popup (GAMING.log:
+# zero vfio devices). Fixes, live-verified by migrating the state by hand
+# and watching the next start fire end-to-end (bind -> attach -> popup):
+# (1) _la_migrate_renamed_profiles: install_live_attach now runs an orphan
+#     scan BEFORE its candidate detection — one orphaned list entry + ONE
+#     rename-signature VM (exists, not in the list, no GPU hostdev in XML,
+#     no profile of its own, AND carries a live-attach marker: the LG
+#     ivshmem or the guest-agent channel) = unambiguous: migrate the profile
+#     dir, the manifest domain= key, the list line, the legacy symlinks, and
+#     sweep the old name's stamps. Ambiguous/unmatched = a loud note with
+#     the manual fix, never a guess. So `sudo vfio --install-live-attach` is
+#     now ALSO the rename fix — no manual surgery.
+# (2) THE HOOK NAMES IT: the old silent skip-not-attached is now
+#     skip-not-attached-possible-rename when the list still names a domain
+#     that no longer exists — journaled AND desktop-notified with the exact
+#     fix command (read-only; the hook never migrates state itself — the
+#     R97 fast/dumb discipline).
+# (3) --live-attach-status surfaces `orphan=<name>` lines for the same
+#     condition, so the doctor/status path shows the broken state instead
+#     of silently listing nothing (the tray ignores unknown keys — R125).
+SCRIPT_REVISION="R126"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -13651,6 +13681,29 @@ case "$PHASE" in
         fi
       else
         hook_log "action=skip-not-attached"
+        # R126: RENAME DETECTION — the silent live-attach failure. This
+        # domain is not in the live-attach list and its XML has no GPU
+        # hostdev (the stripped hotplug-on form). If the list still names a
+        # domain that NO LONGER EXISTS, this VM is almost certainly a RENAME
+        # (virsh domrename / undefine+define) and the hot-attach will NEVER
+        # fire for it until the state is migrated. The old code skipped
+        # silently — the VM booted GPU-less with no popup (the live report:
+        # win11 renamed to GAMING). Say it LOUDLY instead: journal + a
+        # desktop notification naming the exact fix. Read-only — the hook
+        # never migrates state itself (the R97 fast/dumb discipline).
+        _rn_orphan=""
+        while IFS= read -r _rn_entry; do
+          [[ -n "$_rn_entry" ]] || continue
+          if ! LC_ALL=C timeout 10 virsh -c qemu:///system domstate "$_rn_entry" >/dev/null 2>&1; then
+            _rn_orphan="$_rn_entry"
+            break
+          fi
+          :
+        done </var/lib/vfio-dynamic/live-attach-vms 2>/dev/null
+        if [[ -n "$_rn_orphan" ]]; then
+          hook_log "action=skip-not-attached-possible-rename domain=$DOMAIN orphan=$_rn_orphan (fix: sudo vfio --install-live-attach)"
+          _notify_desktop "VFIO hotplug did NOT fire" "VM '$DOMAIN' is not in the live-attach list (it still names '$_rn_orphan', which no longer exists — was the VM renamed?). The GPU was NOT attached. Fix: sudo vfio --install-live-attach"
+        fi
       fi
     elif printf '%s' "$DOMAIN_XML" | vm_uses_guest_gpu; then
       say "vfio-libvirt-hook: VM '$DOMAIN' has guest GPU attached; binding to vfio-pci."
@@ -14790,6 +14843,113 @@ profile_recognize() {
     _la_write_mode "$_rec"
   fi
   printf '%s' "$_rec"
+}
+
+# R126: RENAME MIGRATION for the live-attach per-VM state. The state is keyed
+# by DOMAIN NAME (live-attach-vms + profiles/<dom>/ + the legacy flat
+# live-attach-*.xml symlinks + per-domain stamps), and a `virsh domrename`
+# (or undefine + define under a new name) leaves ALL of it orphaned under
+# the OLD name. The failure is SILENT: the hook's launch gate greps the list
+# for the NEW domain, finds nothing, and logs action=skip-not-attached — the
+# VM carries its stripped/hotplug-on XML through the rename, so the
+# bind-now fallback does not apply either; the helper never launches and
+# Windows boots GPU-less with no popup (the live report: win11 -> GAMING).
+# This scan pairs each ORPHAN (a live-attach-vms line whose domain no longer
+# exists in libvirt) with the RENAME SIGNATURE on an existing VM: a domain
+# that is NOT in the list, has NO guest-GPU hostdev in its XML, has NO
+# profile fragment of its own, AND carries a live-attach marker (the
+# Looking Glass ivshmem or the qemu guest-agent channel — both injected by
+# install_live_attach, so a plain unrelated VM never matches). Exactly one
+# orphan + exactly one signature = unambiguous: migrate the profile dir,
+# the manifest domain= key, the list line, the legacy flat symlinks, and
+# sweep the old name's stamps. Anything ambiguous or unmatched = a LOUD
+# note with the manual fix — never a guess. Read-only pairing; writes
+# DRY_RUN-gated; best-effort (never aborts the install).
+_la_migrate_renamed_profiles() {
+  [[ -f "$LIVE_ATTACH_VM_LIST" ]] || return 0
+  have_cmd virsh || return 0
+  local _ol _ost _sig _xml _pdir _dir
+  local -a _orphans=() _sigs=()
+  _dir="${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic}"
+  while IFS= read -r _ol; do
+    [[ -n "$_ol" ]] || continue
+    _ost="$(LC_ALL=C timeout 10 virsh -c qemu:///system domstate "$_ol" 2>/dev/null || true)"
+    if [[ -z "$_ost" ]]; then
+      _orphans+=("$_ol")
+    fi
+    :
+  done <"$LIVE_ATTACH_VM_LIST"
+  (( ${#_orphans[@]} > 0 )) || return 0
+  while IFS= read -r _sig; do
+    [[ -n "$_sig" ]] || continue
+    if grep -Fixq "$_sig" "$LIVE_ATTACH_VM_LIST" 2>/dev/null; then
+      continue
+    fi
+    _pdir="$(_la_profile_dir "$_sig" 2>/dev/null || true)"
+    if [[ -n "$_pdir" && -d "$_pdir" ]]; then
+      continue
+    fi
+    _xml="$(virsh -c qemu:///system dumpxml --inactive "$_sig" 2>/dev/null || true)"
+    [[ -n "$_xml" ]] || continue
+    if printf '%s' "$_xml" | _xml_has_gpu_hostdev "${GUEST_GPU_BDF:-}" 2>/dev/null; then
+      continue
+    fi
+    # live-attach marker gate (LG ivshmem or the guest-agent channel) so an
+    # unrelated GPU-less VM never masquerades as the rename signature.
+    if ! grep -q "model type='ivshmem-plain'" <<<"$_xml" 2>/dev/null \
+       && ! grep -q "org.qemu.guest_agent.0" <<<"$_xml" 2>/dev/null; then
+      continue
+    fi
+    _sigs+=("$_sig")
+    :
+  done < <(virsh -c qemu:///system list --all --name 2>/dev/null)
+  say
+  hdr "Live-attach rename check (R126)"
+  if (( ${#_orphans[@]} == 1 && ${#_sigs[@]} == 1 )); then
+    _ol="${_orphans[0]}"
+    _sig="${_sigs[0]}"
+    note "Orphaned live-attach state for '$_ol' (the domain no longer exists) + one"
+    note "rename-signature VM '$_sig' (GPU-less, state-less, live-attach markers present)."
+    note "Migrating '$_ol' -> '$_sig'."
+    if (( ! DRY_RUN )); then
+      if [[ -d "$_dir/profiles/$_ol" ]]; then
+        mv "$_dir/profiles/$_ol" "$_dir/profiles/$_sig"
+      fi
+      sed -i "s/^domain=$_ol\$/domain=$_sig/" "$_dir/profiles/$_sig/manifest" 2>/dev/null || true
+      sed -i "s/^$_ol\$/$_sig/" "$LIVE_ATTACH_VM_LIST"
+      local _lk _lt
+      for _lk in live-attach-gpu.xml live-attach-audio.xml; do
+        if [[ -L "$_dir/$_lk" ]]; then
+          _lt="$(readlink "$_dir/$_lk" 2>/dev/null || true)"
+          case "$_lt" in
+            */profiles/$_ol/*)
+              ln -sfn "${_lt/\/profiles\/${_ol}\//\/profiles\/${_sig}/}" "$_dir/$_lk"
+              ;;
+          esac
+        fi
+      done
+      rm -f "$_dir/vm-start.$_ol.ts" \
+            "$_dir/dead-gpu-fallback.$_ol" \
+            "$_dir/restore-mode-off.$_ol" \
+            "$_dir/maintenance-mode.$_ol" 2>/dev/null || true
+    fi
+    say "  ✔ Live-attach state migrated: '$_ol' -> '$_sig' (profile, manifest, list, symlinks, stamps)."
+  else
+    for _ol in "${_orphans[@]}"; do
+      note "Orphaned live-attach state for '$_ol' (the domain no longer exists — was the VM renamed?)."
+    done
+    if (( ${#_sigs[@]} > 1 )); then
+      note "Multiple possible renamed VMs (refusing to guess): ${_sigs[*]}."
+    elif (( ${#_sigs[@]} == 0 )); then
+      note "No existing VM matches the rename signature (GPU-less + state-less + live-attach markers)."
+    else
+      note "Multiple orphaned entries — one signature; refusing to guess."
+    fi
+    note "Manual fix: rename $_dir/profiles/<old> to profiles/<new>, update the"
+    note "  live-attach-vms line + the live-attach-*.xml symlinks, then re-run:"
+    note "  sudo ${SCRIPT_NAME:-vfio} --install-live-attach"
+  fi
+  return 0
 }
 
 # R44: apply a live-attach mode to <dom> by editing the CURRENT live domain XML
@@ -15998,6 +16158,22 @@ live_attach_status() {
   printf 'mode_file=%s\n' "$_mode_file"
   printf 'gpu=%s\n' "$_gpu"
   printf 'rebar_ok=%s\n' "$_rebar_ok"
+  # R126: ORPHAN VISIBILITY — a live-attach list entry whose domain no
+  # longer exists (the rename signature; the hook logs
+  # skip-not-attached-possible-rename for the renamed VM at start). Surfaced
+  # here so --live-attach-status / --doctor show the broken state instead
+  # of silently listing nothing. The tray ignores unknown keys (R125 token
+  # validation), so this line is additive-safe for every consumer.
+  if [[ -f "$LIVE_ATTACH_VM_LIST" ]] && have_cmd virsh; then
+    local _ol _ost
+    while IFS= read -r _ol; do
+      [[ -n "$_ol" ]] || continue
+      _ost="$(LC_ALL=C timeout 10 virsh -c qemu:///system domstate "$_ol" 2>/dev/null || true)"
+      if [[ -z "$_ost" ]]; then
+        printf 'orphan=%s\n' "$_ol"
+      fi
+    done <"$LIVE_ATTACH_VM_LIST"
+  fi
   if (( _installed )) && have_cmd virsh && libvirt_runtime_ok; then
     local _dom _xml _rec _state
     while IFS= read -r _dom; do
@@ -17825,6 +18001,15 @@ install_live_attach() {
   if (( ! DRY_RUN )); then
     mkdir -p "$_la_dir"
   fi
+
+  # R126: RENAME MIGRATION — run the orphan scan BEFORE the candidate
+  # detection below: a renamed VM (virsh domrename / undefine+define)
+  # carries its stripped/hotplug-on XML but NONE of its name-keyed state
+  # (list, profile, symlinks), so the candidate loop would not even see it
+  # as a guest-GPU VM. The scan pairs the orphaned old-name state with the
+  # rename signature and migrates it — so this re-run is ALSO the rename
+  # fix (no manual surgery).
+  _la_migrate_renamed_profiles
 
   # R44: per-VM recognition + fragment extraction. The CURRENT live XML is the
   # source of truth; only the GPU (+ audio) hostdev is saved as a small fragment

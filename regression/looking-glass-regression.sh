@@ -149,7 +149,11 @@ assert_contains_file "R48g install_looking_glass disclaimer names the client ins
 assert_contains_file "R48h _lg_client_warn_if_missing helper defined" '_lg_client_warn_if_missing() {' "$VFIO_SCRIPT"
 assert_contains_file "R48h smart disclaimer prints the brief ✔-compiled branch" 'already compiled at $LG_CLIENT_BIN' "$VFIO_SCRIPT"
 assert_contains_file "R48h checklist appends compiled marker to LG detail" 'compiled $_lg_compiled_sym' "$VFIO_SCRIPT"
-assert_contains_file "R48h checklist computes compiled marker via _lg_binary_valid" '_lg_binary_valid "${LG_CLIENT_BIN' "$VFIO_SCRIPT"
+# R127 lockstep: the R48h call form changed in the R68 round (the distro/OBS-
+# packaged /usr/bin/looking-glass-client is now a first-class client) — the
+# checklist now ELF-validates BOTH client paths instead of the single
+# $LG_CLIENT_BIN variable. Same intent, current form.
+assert_contains_file "R48h/R68 checklist computes compiled marker via _lg_binary_valid (multi-path)" '_lg_binary_valid /usr/local/bin/looking-glass-client' "$VFIO_SCRIPT"
 _lg_warn_count="$(grep -cF '_lg_client_warn_if_missing' "$VFIO_SCRIPT" 2>/dev/null || echo 0)"
 if (( _lg_warn_count >= 3 )); then
   printf 'PASS: R48h _lg_client_warn_if_missing wired in >=3 places (def + 2 prompts: %d)\n' "$_lg_warn_count"
@@ -438,6 +442,108 @@ if command -v virt-xml-validate >/dev/null 2>&1; then
     record_failure "display-none XML validates"
   fi
 fi
+
+# ===================== R127: maintenance-mode guard + define-safe none =====================
+# Static wiring: the maintenance helper, the guard/notice text, the virtio
+# flip, the honest define failure, the maintenance-aware _lg_apply_to_vm
+# signature, and the define-safe none-conversion internals.
+assert_contains_file "R127 _vm_maintenance_on helper defined" '_vm_maintenance_on() {' "$VFIO_SCRIPT"
+assert_contains_file "R127 revision bumped to R127" 'SCRIPT_REVISION="R127"' "$VFIO_SCRIPT"
+assert_contains_file "R127 maintenance preflight banner in install_looking_glass" 'MAINTENANCE MODE IS ON (VMs below)' "$VFIO_SCRIPT"
+assert_contains_file "R127 per-VM maintenance notice" 'MAINTENANCE MODE IS ON — the GPU is away' "$VFIO_SCRIPT"
+assert_contains_file "R127 maintenance flips the display to the virtio boot display" 'flipping the display to the VIRTIO boot display' "$VFIO_SCRIPT"
+assert_contains_file "R127 _lg_apply_to_vm maintenance guard note" 'maintenance mode ON — keeping the VIRTIO boot display' "$VFIO_SCRIPT"
+assert_contains_file "R127 define failure no longer fakes success" 'the VM XML was NOT changed' "$VFIO_SCRIPT"
+assert_contains_file "R127 define failure prints the real libvirt error" 'libvirt said:' "$VFIO_SCRIPT"
+assert_contains_file "R127 install_live_attach passes the domain to _lg_apply_to_vm" '_lg_apply_to_vm "$_tmp_vm" "" "$_dom"' "$VFIO_SCRIPT"
+assert_contains_file "R127 none-conversion strips the boot-display address pin" 'addr = video.find' "$VFIO_SCRIPT"
+assert_contains_file "R127 none-conversion removes extra video devices" "devices.findall('video')[1:]" "$VFIO_SCRIPT"
+
+# Functional A: _vm_maintenance_on — the flag file IS the maintenance state
+# (it exists until a successful revert); honors the VFIO_DYNAMIC_DIR override
+# the way every dynamic-state reader does. vfio.sh is sourced above, so the
+# helper is live here.
+_r127_dyn="$tmp_dir/dyn"
+mkdir -p "$_r127_dyn"
+VFIO_DYNAMIC_DIR="$_r127_dyn"
+printf 'mode=on\nvideo_model=bochs\n' >"$_r127_dyn/maintenance-mode.win11"
+if _vm_maintenance_on win11; then
+  printf 'PASS: R127 _vm_maintenance_on detects the flag (maintenance ON)\n'
+else
+  printf 'FAIL: R127 _vm_maintenance_on missed the maintenance flag\n' >&2
+  record_failure "R127 _vm_maintenance_on detects the maintenance flag"
+fi
+rm -f "$_r127_dyn/maintenance-mode.win11"
+if _vm_maintenance_on win11; then
+  printf 'FAIL: R127 _vm_maintenance_on true without the flag\n' >&2
+  record_failure "R127 _vm_maintenance_on false without the flag"
+else
+  printf 'PASS: R127 _vm_maintenance_on false without the flag (maintenance OFF)\n'
+fi
+VFIO_DYNAMIC_DIR="/var/lib/vfio-dynamic"
+
+# Functional B: the none-conversion is DEFINE-SAFE. The live bug: maintenance
+# / live-attach pin the boot display to a root-port (<video>...<address .../>),
+# the old none-conversion stripped only the model attrs, the stale pin
+# survived on a type='none' video, and virsh define failed SILENTLY (the ✔
+# line still printed) — the VM never flipped to none.
+mock_pinned="$tmp_dir/mock_pinned.xml"
+cat >"$mock_pinned" <<'XEOF'
+<domain type="kvm">
+  <name>win11</name>
+  <memory unit="KiB">8388608</memory>
+  <vcpu placement="static">4</vcpu>
+  <devices>
+    <hostdev mode="subsystem" type="pci" managed="yes">
+      <source><address domain="0x0000" bus="0x0e" slot="0x00" function="0x0"/></source>
+    </hostdev>
+    <graphics type="spice">
+      <listen type="address" address="127.0.0.1"/>
+    </graphics>
+    <video>
+      <model type="virtio" heads="1" primary="yes"/>
+      <address type="pci" domain="0x0000" bus="0x09" slot="0x00" function="0x0"/>
+    </video>
+  </devices>
+</domain>
+XEOF
+pinned="$tmp_dir/pinned.xml"
+cp "$mock_pinned" "$pinned"
+set +e
+python3 - "$pinned" <"$lg_display_none_py" >/dev/null 2>&1
+rc_pin1=$?
+set -e
+assert_eq "R127 display-none exit 0 on a pinned (maintenance-style) video" "0" "$rc_pin1"
+assert_contains_file "R127 pinned video flipped to none" 'type="none"' "$pinned"
+assert_not_contains_file "R127 stale boot-display address pin stripped (bus 0x09 gone)" 'bus="0x09"' "$pinned"
+set +e
+python3 - "$pinned" <"$lg_display_none_py" >/dev/null 2>&1
+rc_pin2=$?
+set -e
+assert_eq "R127 display-none idempotent after the pin strip (exit 3)" "3" "$rc_pin2"
+
+# Functional C: a SECOND <video> device is removed — libvirt hard-requires a
+# 'none' video to be the only video device (RHBZ 1607825), so a stray second
+# video would make the define fail too.
+twovid="$tmp_dir/twovid.xml"
+cp "$mock_pinned" "$twovid"
+python3 - "$twovid" <<'PYXEOF' >/dev/null 2>&1 || true
+import sys, xml.etree.ElementTree as ET
+p = sys.argv[1]
+t = ET.parse(p); d = t.getroot().find('devices')
+v2 = ET.SubElement(d, 'video'); ET.SubElement(v2, 'model', {'type': 'virtio', 'heads': '1'})
+t.write(p)
+PYXEOF
+_nvid_before="$(grep -c '<video>' "$twovid" 2>/dev/null || echo 0)"
+set +e
+python3 - "$twovid" <"$lg_display_none_py" >/dev/null 2>&1
+rc_2v=$?
+set -e
+assert_eq "R127 two videos before the patch" "2" "$_nvid_before"
+assert_eq "R127 display-none exit 0 with two videos" "0" "$rc_2v"
+_nvid_after="$(grep -c '<video>' "$twovid" 2>/dev/null || echo 0)"
+assert_eq "R127 extra <video> removed (none must be the only video)" "1" "$_nvid_after"
+assert_contains_file "R127 two-video flip lands on none" 'type="none"' "$twovid"
 
 # ===================== R44/live-attach: Functional live-attach display patcher =====================
 # _lg_set_vm_display_live_attach: normalize spice to the LG input block BUT ensure
@@ -774,7 +880,11 @@ assert_contains_file "R48m _lg_remove_desktop_entry helper defined" '_lg_remove_
 assert_contains_file "R48m install_looking_glass_client calls _lg_install_desktop_entry" '_lg_install_desktop_entry' "$VFIO_SCRIPT"
 assert_contains_file "R48m remove_looking_glass_client calls _lg_remove_desktop_entry" '_lg_remove_desktop_entry' "$VFIO_SCRIPT"
 # The desktop entry has the right Exec + Name + Icon.
-assert_contains_file "R48m desktop entry Exec points at LG_CLIENT_BIN" 'Exec=$LG_CLIENT_BIN' "$VFIO_SCRIPT"
+# R127 lockstep: the R48m Exec form changed in the R68 round — the desktop
+# entry now points at the RESOLVED client binary ($_lg_bin, which covers the
+# distro/OBS-packaged /usr/bin/looking-glass-client too), not the single
+# $LG_CLIENT_BIN constant.
+assert_contains_file "R48m/R68 desktop entry Exec points at the resolved client binary" 'Exec=$_lg_bin' "$VFIO_SCRIPT"
 assert_contains_file "R48m desktop entry Name is Looking Glass" 'Name=Looking Glass' "$VFIO_SCRIPT"
 assert_contains_file "R48m desktop entry Icon is video-display" 'Icon=video-display' "$VFIO_SCRIPT"
 # The helper detects the localized desktop folder via XDG user-dirs (NOT hardcoded).

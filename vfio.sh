@@ -1150,7 +1150,39 @@ SCRIPT_NAME="$(basename "$0")"
 # (3) --live-attach-status surfaces `orphan=<name>` lines for the same
 #     condition, so the doctor/status path shows the broken state instead
 #     of silently listing nothing (the tray ignores unknown keys — R125).
-SCRIPT_REVISION="R126"
+# R127 (the live report: "the looking glass setup does not apply its
+# customisation via the vfio TUI — it should change graphics into none,
+# but even after i disabled maintenance and re-applied it did not flip";
+# root-caused live from the state dir + hook log timestamps + a sandbox
+# replay of the exact patch chain): TWO failures, one silent, one design.
+# (1) THE SILENT DEFINE FAILURE — every LG apply reached `virsh define`, the
+#     define FAILED, its stderr was discarded (2>/dev/null), and the loop
+#     STILL printed "✔ Attached ... shmem" — so the host side completed
+#     (green banner, shmem node resized, size persisted) while the VM XML
+#     never changed (mtime forensics: GAMING.xml untouched across the two
+#     runs, 20:31:07 and 20:44:31). The patched XML was in a state libvirt
+#     rejects at define: maintenance/live-attach PIN the boot display to a
+#     root-port (<video>...<address .../></video>), and the none-conversion
+#     only stripped the MODEL attributes — the stale <address> stayed on a
+#     type='none' video; libvirt also hard-requires a 'none' video to be the
+#     ONLY video device. Fixes: _lg_set_vm_display_none now (a) strips the
+#     <address> pin and (b) removes any extra <video> devices, and the
+#     define step captures + prints the real libvirt error instead of
+#     faking the ✔ line.
+# (2) THE MAINTENANCE-MODE DESIGN FLAW (the user request): applying the LG
+#     setup while maintenance mode is ON must NOT silently attempt
+#     video=none — the GPU is away and the VM boots on the maintenance
+#     display; none would fight it. New _vm_maintenance_on() helper (flag:
+#     ${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic}/maintenance-mode.<dom>);
+#     install_looking_glass now prints a prominent notice BEFORE the size
+#     menu when any guest-GPU VM is in maintenance, and per-VM FLIPS the
+#     display handling to the VIRTIO boot display (_lg_set_vm_display_
+#     live_attach) with a note telling the operator to disable maintenance
+#     first (--maintenance-mode / the tray) — video=none then applies on the
+#     re-run after the maintenance session ends. _lg_apply_to_vm (the
+#     live-attach auto-LG path) gets the same guard via an optional domain
+#     argument.
+SCRIPT_REVISION="R127"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -18171,7 +18203,9 @@ GAPYEOF
     fi
     # R105: no explicit size — the effective size is resolved inside (the
     # user's shmem-size choice is respected, never stomped to 64MB).
-    _lg_apply_to_vm "$_tmp_vm" 2>/dev/null || true
+    # R127: pass the domain so the maintenance guard inside keeps the
+    # VIRTIO boot display (never none) while the VM is in maintenance.
+    _lg_apply_to_vm "$_tmp_vm" "" "$_dom" 2>/dev/null || true
     if [[ -n "$_rgb_save" ]]; then
       export VFIO_LA_RESERVED_GUEST_BUSES="$_rgb_save"
     else
@@ -21730,6 +21764,20 @@ _lg_detect_display_server() {
   fi
 }
 
+# R127: Boolean — is <dom> currently in maintenance mode? The maintenance
+# toggle writes the remember flag FIRST (R96: before any change, so a crash
+# mid-change still reverts) and removes it ONLY on a successful revert, so
+# FLAG EXISTS == maintenance ON (the flag's mode= line is the remembered
+# hotplug mode, NOT the maintenance state — do not test it). Reads the same
+# ${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic} root every other dynamic-state
+# reader uses (regression testing points the override at a temp dir).
+# $1 = domain name. Returns 0 when maintenance is ON, 1 otherwise.
+_vm_maintenance_on() {
+  local _dom="$1"
+  [[ -n "$_dom" ]] || return 1
+  [[ -f "${VFIO_DYNAMIC_DIR:-/var/lib/vfio-dynamic}/maintenance-mode.$_dom" ]]
+}
+
 # Idempotent INI merge: ensure [section] key=value exists in $1. (Port of
 # look-setup.sh merge_ini_setting, DRY_RUN-aware.)
 _lg_merge_ini_setting() {
@@ -23357,6 +23405,12 @@ remove_lg_autostart() {
 # port for LG's PureSpice input client; the old <listen type='none'/> listened
 # nowhere so LG input could not connect). Idempotent: exit 3 if already in the
 # target state. $1 = path to a temp file holding the VM dumpxml.
+# R127: a type='none' video must ALSO be address-less and the ONLY <video>
+# device — libvirt rejects the define otherwise ("unsupported configuration";
+# verified live: the stale maintenance/live-attach boot-display root-port
+# <address> pin survived the none-conversion and the define failed SILENTLY,
+# so the VM never flipped to none). The patcher now strips the <address> pin
+# and removes any extra <video> devices as part of the conversion.
 _lg_set_vm_display_none() {
   local _xml_file="$1"
   python3 - "$_xml_file" <<'PYEOF'
@@ -23389,9 +23443,20 @@ if video is not None:
     else:
         if _to_none(model):
             changed = True
+    # R127: a type='none' video must be ADDRESS-LESS — drop the stale
+    # maintenance/live-attach boot-display root-port pin (it survived the
+    # conversion before and made virsh define fail).
+    addr = video.find('address')
+    if addr is not None:
+        video.remove(addr); changed = True
 else:
     video = ET.SubElement(devices, 'video')
     ET.SubElement(video, 'model', {'type': 'none'}); changed = True
+# R127: ... and a 'none' video must be the ONLY video device (libvirt:
+# "a 'none' video type must be the only video device defined for the
+# domain"). Remove any extra <video> devices as part of the conversion.
+for _extra in devices.findall('video')[1:]:
+    devices.remove(_extra); changed = True
 # --- <graphics> normalized to the Looking Glass spice input block: ---
 #   <graphics type='spice' port='-1' autoport='no'>
 #     <listen type='address'/>
@@ -23744,9 +23809,12 @@ _lg_client_install_hints() {
 # amdgpu.rebar=0. Opt into the virtio boot display with
 # VFIO_LIVE_ATTACH_BOOT_DISPLAY=virtio only if headless boot fails (rare).
 # $1 = path to a VM XML file, $2 = shmem size MB (optional; empty = the R105
-# effective size — the user's persisted/detected choice).
+# effective size — the user's persisted/detected choice), $3 = domain name
+# (optional; R127 — when given and the VM is in maintenance mode the display
+# is kept as the VIRTIO boot display instead of flipping to none, matching
+# install_looking_glass's maintenance guard).
 _lg_apply_to_vm() {
-  local _file="$1" _size="${2:-}"
+  local _file="$1" _size="${2:-}" _dom="${3:-}"
   [[ -s "$_file" ]] || return 0
   # R105: no explicit size -> the EFFECTIVE size (the user's persisted menu
   # pick, else the size already on the VM's shmem, else 64) — a blind
@@ -23768,10 +23836,19 @@ _lg_apply_to_vm() {
   # setup where the GPU is genuinely absent at boot and Windows cannot POST
   # headless (rare; the RX 9070 + amdgpu.rebar=0 cold-attach path needs none).
   local _boot_disp="${VFIO_LIVE_ATTACH_BOOT_DISPLAY:-none}"
-  case "${_boot_disp,,}" in
-    virtio) _lg_set_vm_display_live_attach "$_file" || _vd=$? ;;
-    *)      _lg_set_vm_display_none "$_file" || _vd=$? ;;
-  esac
+  if [[ -n "$_dom" ]] && _vm_maintenance_on "$_dom"; then
+    # R127: maintenance mode ON — never flip to none while the VM boots on
+    # the maintenance display (GPU away); keep the VIRTIO boot display and
+    # say so (install_looking_glass's re-run after the maintenance session
+    # applies none).
+    note "  '$_dom': maintenance mode ON — keeping the VIRTIO boot display for Looking Glass (video=none deferred; disable maintenance first)."
+    _lg_set_vm_display_live_attach "$_file" || _vd=$?
+  else
+    case "${_boot_disp,,}" in
+      virtio) _lg_set_vm_display_live_attach "$_file" || _vd=$? ;;
+      *)      _lg_set_vm_display_none "$_file" || _vd=$? ;;
+    esac
+  fi
   if (( _vd != 0 && _vd != 3 )); then
     note "WARN: Looking Glass video/spice patch failed (python exit $_vd) for $_file; continuing."
   fi
@@ -23887,6 +23964,26 @@ install_looking_glass() {
   fi
   say
 
+  # R127: maintenance-mode preflight — if any guest-GPU VM is in maintenance,
+  # say it UP FRONT (before the size prompts) so the operator knows the
+  # video=none customization is deferred for that VM until the maintenance
+  # session ends (the per-VM loop below flips it to the VIRTIO boot display
+  # and repeats the notice).
+  local _pre_dom _pre_xml _maint_any=0
+  while IFS= read -r -d '' _pre_dom; do
+    IFS= read -r -d '' _pre_xml || continue
+    if _vm_maintenance_on "$_pre_dom"; then
+      if (( ! _maint_any )); then
+        note "MAINTENANCE MODE IS ON (VMs below) — the GPU is away and the VM boots on the maintenance"
+        note "display. Disable maintenance first (sudo $SCRIPT_NAME --maintenance-mode or the tray icon) if"
+        note "you want the Looking Glass video=none display; while it is on, this setup keeps those VMs on"
+        note "the VIRTIO boot display and defers video=none until maintenance is off:"
+        _maint_any=1
+      fi
+      note "  - '$_pre_dom' is in maintenance mode"
+    fi
+  done < <(_list_guest_gpu_vms 2>/dev/null)
+
   # Shmem size menu (64/128/256/512 MB by target resolution).
   # R105: SHOW the current effective size first (your earlier choice is
   # respected — a re-pick below replaces it), and PERSIST the explicit pick
@@ -23970,10 +24067,25 @@ install_looking_glass() {
     # Best-effort; exit 3 = already configured, exit 0 = patched, other = warn.
     local _vd_status=0
     local _boot_disp="${VFIO_LIVE_ATTACH_BOOT_DISPLAY:-none}"
-    if [[ "${_boot_disp,,}" == "virtio" ]] && _vm_live_attach_mode_on "$_dom"; then
-      # virtio + mode=on: reserve the GPU + audio guest buses (from the profile
-      # fragments) so the virtio-gpu boot display is pinned OFF those slots
-      # (root-cause fix for hotplug "no driver installed" / Code 28).
+    # R127: MAINTENANCE-MODE GUARD — while the VM is in maintenance (GPU
+    # away, maintenance boot display) video=none must NOT be applied: it
+    # fights the maintenance display, and before R127 the stale boot-display
+    # <address> pin + none made virsh define fail SILENTLY (the live report:
+    # the LG customization "did not apply"). Instead: notify + FLIP to the
+    # VIRTIO boot display (maintenance-safe), and tell the operator to
+    # disable maintenance for the video=none pass.
+    local _maint_on=0
+    if _vm_maintenance_on "$_dom"; then
+      _maint_on=1
+      note "  '$_dom': MAINTENANCE MODE IS ON — the GPU is away and the VM boots on the maintenance display."
+      note "        video=none is DEFERRED. Disable maintenance first (sudo $SCRIPT_NAME --maintenance-mode"
+      note "        or the tray icon), then re-run this setup to switch the display to none."
+    fi
+    if (( _maint_on )) || { [[ "${_boot_disp,,}" == "virtio" ]] && _vm_live_attach_mode_on "$_dom"; }; then
+      # virtio boot display (maintenance OR the live-attach opt-in): reserve
+      # the GPU + audio guest buses (from the profile fragments) so the
+      # virtio-gpu boot display is pinned OFF those slots (root-cause fix
+      # for hotplug "no driver installed" / Code 28).
       local _rgb_gpu _rgb_audio _rgb_save _rgb_val
       _rgb_gpu="$(_la_fragment_guest_bus "$(_la_profile_dir "$_dom")/devices/gpu.xml")"
       _rgb_audio="$(_la_fragment_guest_bus "$(_la_profile_dir "$_dom")/devices/gpu-audio.xml")"
@@ -23982,7 +24094,11 @@ install_looking_glass() {
         _rgb_val="$(printf '%s,%s' "$_rgb_gpu" "$_rgb_audio" | sed -E 's/^,//; s/,$//')"
         export VFIO_LA_RESERVED_GUEST_BUSES="$_rgb_val"
       fi
-      say "  VM '$_dom' — keeping a virtio-gpu boot display (VFIO_LIVE_ATTACH_BOOT_DISPLAY=virtio; mode=on)."
+      if (( _maint_on )); then
+        say "  VM '$_dom' — flipping the display to the VIRTIO boot display (maintenance mode ON; video=none deferred)."
+      else
+        say "  VM '$_dom' — keeping a virtio-gpu boot display (VFIO_LIVE_ATTACH_BOOT_DISPLAY=virtio; mode=on)."
+      fi
       _lg_set_vm_display_live_attach "$_tmp" || _vd_status=$?
       if [[ -n "$_rgb_save" ]]; then
         export VFIO_LA_RESERVED_GUEST_BUSES="$_rgb_save"
@@ -24023,11 +24139,32 @@ install_looking_glass() {
       continue
     fi
     if (( ! DRY_RUN )); then
-      virsh -c qemu:///system define "$_tmp" 2>/dev/null || note "WARN: virsh define failed for '$_dom'."
+      # R127: the define used to discard virsh's stderr AND still print the
+      # ✔ line below — a failed define looked like success while the VM XML
+      # never changed (the live report: two LG applies "did not apply", the
+      # host side green both times). Capture the real libvirt error, print
+      # it, skip the fake ✔, and keep the patched XML for inspection.
+      local _def_err _def_line
+      _def_err="$(mktemp)"
+      if virsh -c qemu:///system define "$_tmp" 2>"$_def_err"; then
+        rm -f "$_def_err"
+        say "  ✔ Attached ${size}MB looking-glass shmem to '$_dom'${do_rebar:+ (+ ReBAR)}."
+        _updated=1
+        rm -f "$_tmp"
+      else
+        note "WARN: virsh define failed for '$_dom' — the VM XML was NOT changed (the display stays as-is). libvirt said:"
+        while IFS= read -r _def_line; do
+          if [[ -n "$_def_line" ]]; then note "        $_def_line"; fi
+        done <"$_def_err"
+        note "        The patched XML is kept for inspection: $_tmp"
+        rm -f "$_def_err"
+        continue
+      fi
+    else
+      say "  [DRY-RUN] would attach ${size}MB looking-glass shmem to '$_dom'${do_rebar:+ (+ ReBAR)}."
+      _updated=1
+      rm -f "$_tmp"
     fi
-    say "  ✔ Attached ${size}MB looking-glass shmem to '$_dom'${do_rebar:+ (+ ReBAR)}."
-    _updated=1
-    rm -f "$_tmp"
   done < <(_list_guest_gpu_vms)
 
   if (( ! _found )); then

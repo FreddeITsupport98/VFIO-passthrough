@@ -1181,8 +1181,39 @@ SCRIPT_NAME="$(basename "$0")"
 #     first (--maintenance-mode / the tray) — video=none then applies on the
 #     re-run after the maintenance session ends. _lg_apply_to_vm (the
 #     live-attach auto-LG path) gets the same guard via an optional domain
-#     argument.
-SCRIPT_REVISION="R127"
+#     argument (the uninstaller rule).
+# R128 (the live report: the tray's hotplug toggle failed three times in a
+# row with rc=1 and only the generic "Check: pkexec / polkit / journalctl"
+# popup — the user had just re-launched the session autostart with
+# `dex -a`; root-caused from the tray log, the full journal window, and the
+# dispatch code): TWO stacked bugs, both in the pkexec-without-a-terminal
+# class the R117 round documented but only fixed at ONE call site:
+# (1) THE TRAY INHERITED (POSSIBLY DEAD) STDIO: the tray's pkexec calls used
+#     subprocess.call — the CLI inherited the tray's stdout/stderr, which for
+#     a dex-spawned tray can be a terminal that has since CLOSED: the CLI's
+#     first output write fails (or the refusal text simply vanishes), it
+#     aborts with rc=1 under set -e, and the popup shows nothing real. Fix:
+#     the tray's run_pkexec helper CAPTURES the CLI output (a pipe the tray
+#     drains — the dead-inherited-stdio class is gone), logs the last lines
+#     ("cli: ..."), and puts them in the failure notification — a failed
+#     toggle now SHOWS its actual reason.
+# (2) prompt_yn's TUI PATH HAD NO TTY GUARD (the R117 class, dispatch level):
+#     with whiptail installed (HAS_TUI) and no terminal (pkexec), whiptail
+#     fails INSTANTLY (it cannot open a tty) and returns 1, and the plain-
+#     text fallback's read EOF'd into a silent return 1 — so the dispatch
+#     "Continue anyway?" guards (libvirt transiently unreachable right
+#     after the 22:03 VM stop: journal shows libvirtd "End of file while
+#     reading data: Input/output error") died as a bare "Aborted by user"
+#     rc=1 with NOTHING shown anywhere. Fix: the TUI path now requires an
+#     OPENABLE /dev/tty — probed by actually opening it, because -r/-w PASS
+#     even with no controlling terminal (the sandbox repro caught whiptail
+#     still firing with "Failed to open terminal." under an -r/-w-only
+#     gate) — and the EOF fallback SAYS "no input available — answering No"
+#     before returning 1. Piped/redirected automation is unaffected (the
+#     plain path still reads stdin; the tty path is only taken when a real
+#     interactive terminal exists — exactly the pre-R128 behavior for
+#     interactive users).
+SCRIPT_REVISION="R128"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -3237,7 +3268,15 @@ prompt_yn() {
   # The dance routes the dialog to the terminal (stderr) and leaves stdout
   # clean. (select_from_list and confirm_phrase already use this dance;
   # prompt_yn was the one missing it.)
-  if (( HAS_TUI )); then
+  # R128: the TUI path REQUIRES an OPENABLE /dev/tty — not just -r/-w:
+  # under pkexec/setsid there is NO controlling terminal, the /dev/tty node
+  # still passes -r/-w, and whiptail then fails with "Failed to open
+  # terminal." (verified live in the sandbox repro) and returned 1 — the
+  # dispatch "Continue anyway?" guards died as a silent "Aborted by user"
+  # rc=1 (the live tray-toggle failure class). Probe by OPENING it; no tty
+  # -> fall through to the plain-text path, which now SAYS when it has no
+  # input instead of dying silently.
+  if (( HAS_TUI )) && { : </dev/tty; } 2>/dev/null; then
     local exit_status
     if [[ "$def" =~ ^[Nn]$ ]]; then
       "$TUI_BIN" --title "$title" --defaultno --yesno "$q" 10 60 3>&1 1>&2 2>&3
@@ -3267,13 +3306,21 @@ prompt_yn() {
       printf '%s [y/N] ' "$q" >"$out"
     fi
     if ! read -r ans <"$in" 2>/dev/null; then
-      # /dev/tty open/read failed (setsid, sudo without an allocated tty, CI):
-      # fall back to stdin/stderr so piped or redirected input still works.
+      # /dev/tty open/read failed (setsid, sudo without an allocated tty, CI,
+      # pkexec from the tray): fall back to stdin/stderr so piped or
+      # redirected input still works.
       if [[ "$in" == "/dev/tty" ]]; then
         in="/dev/stdin"
         out="/dev/stderr"
-        read -r ans <"$in" || return 1
+        if ! read -r ans <"$in"; then
+          # R128: no input anywhere (pkexec/detached) — answer No LOUDLY
+          # instead of the old silent return 1 (the CLI died with a bare
+          # "Aborted by user" rc=1 and nothing was shown anywhere).
+          printf '%s\n' "(no input available — answering No/cancel)" >"$out" || true
+          return 1
+        fi
       else
+        printf '%s\n' "(no input available — answering No/cancel)" >"$out" || true
         return 1
       fi
     fi
@@ -17250,6 +17297,31 @@ def confirm(title, text):
     except Exception:
         return False
 
+def run_pkexec(args):
+    # R128: CAPTURE the CLI's output instead of inheriting this process's
+    # stdio. The live bug (dex -a): the tray's stdout was a terminal that had
+    # since CLOSED — the CLI's first output write failed and aborted it
+    # (rc=1 under set -e), or the refusal text simply reached nobody, and the
+    # popup showed only the generic "Check: pkexec / polkit / journalctl".
+    # Here the CLI's stdout is a pipe WE drain (the dead-inherited-stdio
+    # class is gone), the last lines land in the tray log ("cli: ..."), and
+    # failures put them in the notification. Returns (rc, tail_lines).
+    try:
+        p = subprocess.run(["pkexec", VFIO_BIN] + list(args),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           text=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        _log("run_pkexec timeout args=%s" % (args,))
+        return 124, ["(no output — pkexec timed out after 180s)"]
+    except Exception as e:
+        _log("run_pkexec exception=%s" % e)
+        return 127, ["(could not launch pkexec: %s)" % e]
+    lines = [l.strip() for l in (p.stdout or "").splitlines() if l.strip()]
+    tail = lines[-6:]
+    for l in tail:
+        _log("cli: %s" % l)
+    return p.returncode, tail
+
 def do_toggle():
     _log("do_toggle entry")
     # R108: refuse while a maintenance session is active — a toggle would
@@ -17283,22 +17355,27 @@ def do_toggle():
         notify("VFIO hotplug", "Toggle cancelled.")
         _log("do_toggle cancelled by user")
         return
-    try:
-        _log("do_toggle launching pkexec vfio --live-attach-toggle")
-        rc = subprocess.call(["pkexec", VFIO_BIN, "--live-attach-toggle"])
-        _log("do_toggle pkexec rc=%s" % rc)
-    except Exception as e:
-        notify("VFIO hotplug", "Failed to launch pkexec: %s" % e, "critical")
-        _log("do_toggle pkexec exception=%s" % e)
-        return
+    _log("do_toggle launching pkexec vfio --live-attach-toggle")
+    rc, tail = run_pkexec(["--live-attach-toggle"])
+    _log("do_toggle pkexec rc=%s" % rc)
     nst = read_status()
     new = nst["recognized"] or nst["mode_file"]
     if rc == 0 and new in ("on", "off"):
         notify("VFIO hotplug", "Hotplug is now %s." % new.upper())
     elif rc == 0:
-        notify("VFIO hotplug", "Toggle ran but the VM was not redefined (running/unknown). Shut it off and re-run.", "critical")
+        msg = "Toggle ran but the VM was not redefined (running/unknown). Shut it off and re-run."
+        if tail:
+            msg += "\n\n" + "\n".join(tail[-3:])
+        notify("VFIO hotplug", msg, "critical")
     else:
-        notify("VFIO hotplug", "Toggle failed (rc=%s). Check: pkexec / polkit / journalctl." % rc, "critical")
+        # R128: show the CLI's ACTUAL last lines — the real refusal reason —
+        # instead of the old generic "Check: pkexec / polkit / journalctl".
+        msg = "Toggle failed (rc=%s)." % rc
+        if tail:
+            msg += "\n\nLast output:\n" + "\n".join(tail[-4:])
+        else:
+            msg += "\nNo CLI output captured — check: pkexec / polkit / journalctl."
+        notify("VFIO hotplug", msg, "critical")
 
 def maintenance_active():
     # R101: True when any per-VM maintenance flag exists. The state dir and
@@ -17330,14 +17407,9 @@ def do_maintenance():
         notify("VFIO maintenance", "Cancelled.")
         _log("do_maintenance cancelled by user")
         return
-    try:
-        _log("do_maintenance launching pkexec vfio --maintenance-mode")
-        rc = subprocess.call(["pkexec", VFIO_BIN, "--maintenance-mode"])
-        _log("do_maintenance pkexec rc=%s" % rc)
-    except Exception as e:
-        notify("VFIO maintenance", "Failed to launch pkexec: %s" % e, "critical")
-        _log("do_maintenance pkexec exception=%s" % e)
-        return
+    _log("do_maintenance launching pkexec vfio --maintenance-mode")
+    rc, tail = run_pkexec(["--maintenance-mode"])
+    _log("do_maintenance pkexec rc=%s" % rc)
     now = maintenance_active()
     if rc == 0 and now != on:
         if now:
@@ -17345,9 +17417,18 @@ def do_maintenance():
         else:
             notify("VFIO maintenance", "Maintenance mode is OFF — everything restored as remembered.")
     elif rc == 0:
-        notify("VFIO maintenance", "Ran but no VM was changed (running/unknown). Shut it off and re-run.", "critical")
+        msg = "Ran but no VM was changed (running/unknown). Shut it off and re-run."
+        if tail:
+            msg += "\n\n" + "\n".join(tail[-3:])
+        notify("VFIO maintenance", msg, "critical")
     else:
-        notify("VFIO maintenance", "Failed (rc=%s). Check: pkexec / polkit / journalctl." % rc, "critical")
+        # R128: the real refusal reason in the popup (run_pkexec captured it).
+        msg = "Failed (rc=%s)." % rc
+        if tail:
+            msg += "\n\nLast output:\n" + "\n".join(tail[-4:])
+        else:
+            msg += "\nNo CLI output captured — check: pkexec / polkit / journalctl."
+        notify("VFIO maintenance", msg, "critical")
 
 def s3_enabled():
     # R112: True when VFIO_DYNAMIC_S3_RESET="1" in the world-readable conf.
@@ -17429,22 +17510,24 @@ def do_s3_toggle():
         notify("VFIO S3", "Cancelled.")
         return
     flag = "--s3-reset-off" if on else "--s3-reset-on"
-    try:
-        _log("do_s3_toggle launching pkexec vfio %s" % flag)
-        rc = subprocess.call(["pkexec", VFIO_BIN, flag])
-        _log("do_s3_toggle pkexec rc=%s" % rc)
-    except Exception as e:
-        notify("VFIO S3", "Failed to launch pkexec: %s" % e, "critical")
-        return
+    _log("do_s3_toggle launching pkexec vfio %s" % flag)
+    rc, tail = run_pkexec([flag])
+    _log("do_s3_toggle pkexec rc=%s" % rc)
     now = s3_enabled()
     if now != on:
         notify("VFIO S3", "The S3 reset cycle is now %s." % ("ON — the host power-cleans the card after every VM stop" if now else "OFF"))
     elif rc == 0:
-        notify("VFIO S3", "Ran but the state did not change. Check: journalctl -t vfio-dynamic (s3reset).", "critical")
+        msg = "Ran but the state did not change. Check: journalctl -t vfio-dynamic (s3reset)."
+        if tail:
+            msg += "\n\n" + "\n".join(tail[-3:])
+        notify("VFIO S3", msg, "critical")
     else:
-        notify("VFIO S3",
-               "Refused (rc=%s) — streak %s/5 (the 5/5 manual protocol gate): run 5 passing\n"
-               "'S3 test one cycle' runs after full use-and-shutdown cycles (a FAIL resets the streak)." % (rc, s3_streak()), "critical")
+        # R128: the real refusal reason in the popup (run_pkexec captured it).
+        msg = ("Refused (rc=%s) — streak %s/5 (the 5/5 manual protocol gate): run 5 passing\n"
+               "'S3 test one cycle' runs after full use-and-shutdown cycles (a FAIL resets the streak)." % (rc, s3_streak()))
+        if tail:
+            msg += "\n\nLast output:\n" + "\n".join(tail[-4:])
+        notify("VFIO S3", msg, "critical")
 
 def do_s3_test():
     # R112: ONE manual S3 cycle from the tray — the strong confirm says the
@@ -17459,13 +17542,9 @@ def do_s3_test():
     if not ok:
         notify("VFIO S3", "Cancelled.")
         return
-    try:
-        _log("do_s3_test launching pkexec vfio --s3-test")
-        rc = subprocess.call(["pkexec", VFIO_BIN, "--s3-test"])
-        _log("do_s3_test pkexec rc=%s" % rc)
-    except Exception as e:
-        notify("VFIO S3", "Failed to launch pkexec: %s" % e, "critical")
-        return
+    _log("do_s3_test launching pkexec vfio --s3-test")
+    rc, tail = run_pkexec(["--s3-test"])
+    _log("do_s3_test pkexec rc=%s" % rc)
     # R116: the streak is IN the notification — no CLI round-trip needed.
     # R118: rc=2 is the ABORT class — the cycle could not run (e.g. the
     # suspend was refused; the live case: a masked suspend.target) — the

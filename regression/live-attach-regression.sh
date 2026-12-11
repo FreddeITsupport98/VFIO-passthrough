@@ -2729,9 +2729,14 @@ assert_contains_file \
   "R41 tray applet confirms via zenity --question" \
   'zenity", "--question"' \
   "$VFIO_SCRIPT"
+# R128 lockstep: the call form changed in the R128 round — the tray now
+# launches pkexec through the run_pkexec capture helper (the raw inherited-
+# stdio call could die on a dead tray stdout and its output was lost; the
+# pkexec launch itself lives inside run_pkexec — asserted by the R128
+# block). Same intent, current form.
 assert_contains_file \
-  "R41 tray applet toggles via pkexec vfio --live-attach-toggle" \
-  '"pkexec", VFIO_BIN, "--live-attach-toggle"' \
+  "R41/R128 tray applet toggles via pkexec vfio --live-attach-toggle (captured)" \
+  'rc, tail = run_pkexec(["--live-attach-toggle"])' \
   "$VFIO_SCRIPT"
 assert_contains_file \
   "R41 tray applet reports result via notify-send" \
@@ -3948,6 +3953,64 @@ else
   printf 'PASS: R48i toggle stripped the GPU in mode=on\n'
 fi
 rm -rf "$_r48it_root"
+
+# ===================== R128: tray pkexec capture + prompt_yn tty gate =====================
+# The live report: three tray toggles in a row failed rc=1 with only the
+# generic "Check: pkexec / polkit / journalctl" popup (the tray had been
+# re-launched via `dex -a`, libvirt was transiently unreachable right after
+# a VM stop, and the dispatch "Continue anyway?" guard hit prompt_yn with
+# no terminal — whiptail/the EOF read died silently). Locks for both fixes.
+assert_contains_file "R128 revision bumped to R128" 'SCRIPT_REVISION="R128"' "$VFIO_SCRIPT"
+assert_contains_file "R128 tray run_pkexec helper defined" 'def run_pkexec(args):' "$VFIO_SCRIPT"
+assert_contains_file "R128 tray toggle captures pkexec output" 'rc, tail = run_pkexec(["--live-attach-toggle"])' "$VFIO_SCRIPT"
+assert_contains_file "R128 tray maintenance captures pkexec output" 'rc, tail = run_pkexec(["--maintenance-mode"])' "$VFIO_SCRIPT"
+assert_contains_file "R128 tray s3 toggle captures pkexec output" 'rc, tail = run_pkexec([flag])' "$VFIO_SCRIPT"
+assert_contains_file "R128 tray s3 test captures pkexec output" 'rc, tail = run_pkexec(["--s3-test"])' "$VFIO_SCRIPT"
+if grep -qF 'subprocess.call(["pkexec"' "$VFIO_SCRIPT"; then
+  printf 'FAIL: R128 a raw inherited-stdio pkexec call is still present in the tray\n' >&2
+  record_failure "R128 no raw pkexec call left in the tray"
+else
+  printf 'PASS: R128 no raw inherited-stdio pkexec call left in the tray\n'
+fi
+assert_contains_file "R128 failure popup shows the captured CLI tail" 'Last output:' "$VFIO_SCRIPT"
+assert_contains_file "R128 prompt_yn TUI path gated on an OPENABLE tty" 'if (( HAS_TUI )) && { : </dev/tty; } 2>/dev/null; then' "$VFIO_SCRIPT"
+assert_contains_file "R128 prompt_yn EOF says it is answering No" '(no input available — answering No/cancel)' "$VFIO_SCRIPT"
+
+# R128 functional: the EXTRACTED prompt_yn, driven with NO terminal (setsid
+# + /dev/null stdin — the pkexec class), must return 1 AND say so on stderr
+# (the old code returned 1 silently — the invisible "Aborted by user").
+# Bounded by timeout so it can never hang a suite run; skipped (best-effort
+# PASS note) where setsid is unavailable.
+if command -v setsid >/dev/null 2>&1; then
+  _r128_pyn_dir="$(mktemp -d)"
+  awk '/^prompt_yn\(\) \{/{f=1} f{print} f && /^}/{exit}' "$VFIO_SCRIPT" >"$_r128_pyn_dir/fn.sh"
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'RECOMMENDED_MODE=0\nHAS_TUI=0\nTUI_BIN=""\n'
+    printf 'declare -A _RECOMMENDED_ANSWERS=()\ndeclare -A CTX=()\n'
+    printf 'pci_boot_vga_flag() { echo 0; }\n'
+    cat "$_r128_pyn_dir/fn.sh"
+    printf 'prompt_yn "Continue anyway?" N "R128 test" </dev/null 2>"%s.err"\necho $? > "%s.rc"\n' \
+      "$_r128_pyn_dir/p" "$_r128_pyn_dir/p"
+  } >"$_r128_pyn_dir/run.sh"
+  chmod +x "$_r128_pyn_dir/run.sh"
+  setsid timeout 15 "$_r128_pyn_dir/run.sh" >/dev/null 2>&1
+  _r128_rc="$(cat "$_r128_pyn_dir/p.rc" 2>/dev/null || echo missing)"
+  if grep -q "no input available" "$_r128_pyn_dir/p.err" 2>/dev/null; then
+    _r128_note=seen
+  else
+    _r128_note=missing
+  fi
+  if [[ "$_r128_rc" == "1" && "$_r128_note" == "seen" ]]; then
+    printf 'PASS: R128 prompt_yn no-terminal: rc=1 + the loud no-input note\n'
+  else
+    printf 'FAIL: R128 prompt_yn no-terminal (rc=%s, note=%s)\n' "$_r128_rc" "$_r128_note" >&2
+    record_failure "R128 prompt_yn no-terminal refuses loudly"
+  fi
+  rm -rf "$_r128_pyn_dir"
+else
+  printf 'PASS: R128 prompt_yn no-terminal functional skipped (setsid unavailable)\n'
+fi
 
 if (( fail != 0 )); then
   printf '\nFAIL SUMMARY (%d)\n' "${#FAILED_ASSERTIONS[@]}" >&2

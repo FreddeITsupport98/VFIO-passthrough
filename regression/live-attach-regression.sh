@@ -3960,7 +3960,10 @@ rm -rf "$_r48it_root"
 # re-launched via `dex -a`, libvirt was transiently unreachable right after
 # a VM stop, and the dispatch "Continue anyway?" guard hit prompt_yn with
 # no terminal — whiptail/the EOF read died silently). Locks for both fixes.
-assert_contains_file "R128 revision bumped to R128" 'SCRIPT_REVISION="R128"' "$VFIO_SCRIPT"
+# R129 lockstep: the revision moved on to R129 — this older lock is now
+# value-agnostic (the CURRENT revision value is locked by the newest
+# round's assert, so a bump never stales this one again).
+assert_contains_file "R128+ SCRIPT_REVISION is defined" 'SCRIPT_REVISION="R' "$VFIO_SCRIPT"
 assert_contains_file "R128 tray run_pkexec helper defined" 'def run_pkexec(args):' "$VFIO_SCRIPT"
 assert_contains_file "R128 tray toggle captures pkexec output" 'rc, tail = run_pkexec(["--live-attach-toggle"])' "$VFIO_SCRIPT"
 assert_contains_file "R128 tray maintenance captures pkexec output" 'rc, tail = run_pkexec(["--maintenance-mode"])' "$VFIO_SCRIPT"
@@ -4011,6 +4014,97 @@ if command -v setsid >/dev/null 2>&1; then
 else
   printf 'PASS: R128 prompt_yn no-terminal functional skipped (setsid unavailable)\n'
 fi
+
+# ===================== R129: VM DNS follows the host resolver (detected) =====================
+# The live reports: "the symlink fixed it att to script so it auto do that" +
+# "make sur it detecty if it the fic is needed" — every guest-GPU VM on the
+# libvirt NAT network resolves via libvirt's dnsmasq -> the HOST's
+# /etc/resolv.conf, and the host's resolved.conf was INERT (resolved not
+# running; resolv.conf was NetworkManager's). Locks for the detect-only-
+# what's-wrong helper + its wiring into BOTH install_live_attach paths.
+assert_contains_file "R129 revision bumped to R129" 'SCRIPT_REVISION="R129"' "$VFIO_SCRIPT"
+assert_contains_file "R129 ensure_resolved_stub_dns helper defined" 'ensure_resolved_stub_dns() {' "$VFIO_SCRIPT"
+assert_contains_file "R129 detection: unit installed check" 'systemctl cat "$_unit"' "$VFIO_SCRIPT"
+assert_contains_file "R129 detection: resolved-running check" 'systemctl is-active --quiet "$_unit"' "$VFIO_SCRIPT"
+assert_contains_file "R129 detection: resolv.conf resolves-to-stub check" 'readlink -f "$_rc_conf"' "$VFIO_SCRIPT"
+assert_contains_file "R129 fix: relink resolv.conf to the stub" 'ln -sfn "$_stub" "$_rc_conf"' "$VFIO_SCRIPT"
+assert_contains_file "R129 dnsmasq SIGHUP (VM-safe re-read)" 'kill -HUP "$_pid"' "$VFIO_SCRIPT"
+assert_contains_file "R129 all-good one-liner (nothing touched)" 'VM DNS chain OK' "$VFIO_SCRIPT"
+_r129_wire_count="$(grep -cF 'ensure_resolved_stub_dns' "$VFIO_SCRIPT" 2>/dev/null || echo 0)"
+if (( _r129_wire_count >= 3 )); then
+  printf 'PASS: R129 wired in >=3 places (def + both install_live_attach paths: %d)\n' "$_r129_wire_count"
+else
+  printf 'FAIL: R129 wired in only %d places (expected >=3: def + 2 call sites)\n' "$_r129_wire_count" >&2
+  record_failure "R129 ensure_resolved_stub_dns wired into both install_live_attach paths"
+fi
+
+# R129 functional: the three detection cases, driven in a sandbox with a
+# stub systemctl + overridable paths (the exact live scenarios).
+_r129_root="$(mktemp -d)"
+_r129_bin="$_r129_root/bin"
+mkdir -p "$_r129_bin"
+_r129_marker="$_r129_root/resolved-running.marker"
+_r129_mkctl() { # $1 = cat-exit (0 = unit installed, 1 = absent)
+  cat >"$_r129_bin/systemctl" <<CTL
+#!/usr/bin/env bash
+case "\$1" in
+  cat) exit $1 ;;
+  is-active)
+    if [[ "\$*" == *systemd-resolved* ]]; then
+      [[ -f "$_r129_marker" ]] && exit 0
+      exit 1
+    fi
+    exit 1 ;;
+  enable) touch "$_r129_marker"; exit 0 ;;
+  *) exit 0 ;;
+esac
+CTL
+  chmod +x "$_r129_bin/systemctl"
+}
+_r129_run() { # $1 = resolv.conf path
+  PATH="$_r129_bin:$PATH" VFIO_RESOLV_CONF="$1" VFIO_RESOLVED_STUB="$_r129_root/stub" \
+    bash -c "source '$VFIO_SCRIPT' >/dev/null 2>&1; ensure_resolved_stub_dns" 2>&1
+}
+# Case B: needs the fix (installed, not running, resolv.conf NOT the stub).
+_r129_mkctl 0
+printf 'nameserver 192.168.2.1\n' >"$_r129_root/rc"
+touch "$_r129_root/stub"
+rm -f "$_r129_marker"
+_r129_out="$(mktemp)"
+_r129_run "$_r129_root/rc" >"$_r129_out"
+_r129_b_ok=0
+[[ -f "$_r129_marker" ]] || _r129_b_ok=1
+[[ "$(readlink -f "$_r129_root/rc" 2>/dev/null)" == "$_r129_root/stub" ]] || _r129_b_ok=1
+grep -q "DETECTED" "$_r129_out" || _r129_b_ok=1
+if (( _r129_b_ok == 0 )); then
+  printf 'PASS: R129 case B — detected + started resolved + relinked resolv.conf (backed up)\n'
+else
+  printf 'FAIL: R129 case B — the needed fix did not fully apply\n' >&2
+  sed 's/^/  /' "$_r129_out" >&2
+  record_failure "R129 case B: the needed fix applies (start + relink + backup)"
+fi
+# Case C: idempotent (everything now correct -> ONE line, nothing touched).
+_r129_run "$_r129_root/rc" >"$_r129_out"
+if grep -q "no fix needed" "$_r129_out" && ! grep -q "DETECTED" "$_r129_out"; then
+  printf 'PASS: R129 case C — idempotent re-run (one ✔ line, nothing acted on)\n'
+else
+  printf 'FAIL: R129 case C — the idempotent re-run acted again or stayed silent\n' >&2
+  sed 's/^/  /' "$_r129_out" >&2
+  record_failure "R129 case C: idempotent no-op when the chain is already correct"
+fi
+# Case A: resolved not installed -> note + the file untouched.
+_r129_mkctl 1
+printf 'nameserver 192.168.2.1\n' >"$_r129_root/other-rc"
+_r129_run "$_r129_root/other-rc" >"$_r129_out"
+if grep -q "not installed" "$_r129_out" && [[ ! -L "$_r129_root/other-rc" ]]; then
+  printf 'PASS: R129 case A — not installed: note only, resolv.conf untouched\n'
+else
+  printf 'FAIL: R129 case A — acted on a host without systemd-resolved\n' >&2
+  sed 's/^/  /' "$_r129_out" >&2
+  record_failure "R129 case A: no-op when systemd-resolved is not installed"
+fi
+rm -f "$_r129_out"
+rm -rf "$_r129_root"
 
 if (( fail != 0 )); then
   printf '\nFAIL SUMMARY (%d)\n' "${#FAILED_ASSERTIONS[@]}" >&2

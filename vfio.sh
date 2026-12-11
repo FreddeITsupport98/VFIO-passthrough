@@ -1213,7 +1213,25 @@ SCRIPT_NAME="$(basename "$0")"
 #     plain path still reads stdin; the tty path is only taken when a real
 #     interactive terminal exists — exactly the pre-R128 behavior for
 #     interactive users).
-SCRIPT_REVISION="R128"
+# R129 (the live reports: "the symlink fixed it att to script so it auto do
+# that" + "make sur it detecty if it the fic is needed" — after the manual
+# resolved-stub symlink fixed the VM's DNS): the VM DNS chain is now
+# DETECTED and (only when needed) auto-fixed on every --install-live-attach
+# run. The verified live chain: Windows (GAMING, libvirt default NAT) ->
+# libvirt's dnsmasq on virbr0 (192.168.122.1) -> the HOST's /etc/resolv.conf
+# — and the host had a fully configured resolved.conf (ControlD DoT) that
+# was INERT (systemd-resolved enabled but NOT running; resolv.conf was
+# NetworkManager's file -> the LAN router), so the VM silently bypassed the
+# operator's DNS settings. The new ensure_resolved_stub_dns: (1) resolved
+# not installed -> no-op note; (2) installed but not running -> enable
+# --now; (3) resolv.conf not resolving to the stub -> backup + ln -sfn
+# (NetworkManager may flip a plain symlink back — the permanent NM drop-in
+# is printed as a note, not silently written); (4) when anything changed,
+# SIGHUP libvirt's dnsmasq so it re-reads resolv.conf immediately (VM-safe:
+# no network bounce, leases live). A fully-correct host gets ONE green ✔
+# line and nothing is touched. Paths/unit overridable for the regression
+# sandbox (VFIO_RESOLV_CONF / VFIO_RESOLVED_STUB / VFIO_RESOLVED_UNIT).
+SCRIPT_REVISION="R129"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -18048,6 +18066,109 @@ remove_live_attach_tray() {
   return 0
 }
 
+# R129: ensure VM DNS follows the host's systemd-resolved — DETECTED, never
+# forced (the live reports: "the symlink fixed it att to script so it auto
+# do that" + "make sur it detecty if it the fic is needed"). The verified
+# live chain: Windows (GAMING, libvirt default NAT) -> libvirt's dnsmasq on
+# virbr0 (192.168.122.1) -> the HOST's /etc/resolv.conf. The host had a
+# fully configured resolved.conf (ControlD DoT) that was INERT — resolved
+# was not running and resolv.conf was NetworkManager's file — so the VM
+# silently resolved via the LAN router (192.168.2.1) instead. This helper
+# DETECTS each condition and fixes ONLY what is wrong; a fully-correct host
+# gets ONE green line and nothing is touched:
+#   (1) systemd-resolved not installed      -> note + no-op (foreign
+#       resolv.conf arrangements are never touched).
+#   (2) installed but NOT running           -> systemctl enable --now.
+#   (3) /etc/resolv.conf does not resolve   -> backup + ln -sfn to the stub
+#       to the stub                            (NetworkManager may flip a
+#                                               plain symlink back — the
+#                                               permanent fix, the NM
+#                                               dns=systemd-resolved drop-
+#                                               in, is printed as a note).
+#   (4) libvirt's dnsmasq reads resolv.conf -> SIGHUP it ONLY when (2)/(3)
+#       only at start                          fired (VM-safe: no network
+#                                               bounce, leases live).
+# Idempotent — every condition is re-detected on each run. Paths + unit
+# overridable (VFIO_RESOLV_CONF / VFIO_RESOLVED_STUB / VFIO_RESOLVED_UNIT)
+# so the regression suite drives the whole helper in a sandbox.
+ensure_resolved_stub_dns() {
+  local _rc_conf="${VFIO_RESOLV_CONF:-/etc/resolv.conf}"
+  local _stub="${VFIO_RESOLVED_STUB:-/run/systemd/resolve/stub-resolv.conf}"
+  local _unit="${VFIO_RESOLVED_UNIT:-systemd-resolved}"
+  local _need_start=0 _need_link=0 _pid _hup_n=0
+  # (1) Not installed? Nothing to detect or fix — leave the host alone.
+  if ! systemctl cat "$_unit" >/dev/null 2>&1; then
+    note "VM DNS: systemd-resolved is not installed on this host — keeping the current $_rc_conf chain (no fix needed)."
+    return 0
+  fi
+  # (2) Detection: is resolved actually running?
+  if ! systemctl is-active --quiet "$_unit" 2>/dev/null; then _need_start=1; fi
+  # (3) Detection: does resolv.conf already resolve to the stub?
+  if [[ "$(readlink -f "$_rc_conf" 2>/dev/null || printf '%s' "$_rc_conf")" != "$_stub" ]]; then _need_link=1; fi
+  # All good? ONE line, nothing touched (the R48h smart-disclaimer pattern).
+  if (( ! _need_start && ! _need_link )); then
+    if (( ENABLE_COLOR )); then
+      say "  ${C_GREEN}✔${C_RESET} VM DNS chain OK: $_unit is running and $_rc_conf -> the resolved stub (no fix needed)."
+    else
+      say "  ✔ VM DNS chain OK: $_unit is running and $_rc_conf -> the resolved stub (no fix needed)."
+    fi
+    return 0
+  fi
+  say
+  hdr "VM DNS follows the host resolver (systemd-resolved)"
+  note "Guest-GPU VMs on the libvirt NAT network resolve via libvirt's dnsmasq -> the host's"
+  note "resolv.conf. A configured-but-inert resolved (not running, or resolv.conf not at its"
+  note "stub) sends VM DNS to the LAN router instead of your resolved.conf settings (DoT,"
+  note "DNSSEC, caching) — detected and fixed below."
+  if (( _need_start )); then
+    note "DETECTED: $_unit is installed but NOT running — your resolved.conf is inert."
+    if (( DRY_RUN )); then
+      note "[DRY-RUN] would: systemctl enable --now $_unit"
+    else
+      if ! run systemctl enable --now "$_unit"; then
+        note "WARN: could not start $_unit — leaving $_rc_conf untouched."
+        return 0
+      fi
+      say "  ✔ Started + enabled $_unit."
+    fi
+  else
+    say "  ✔ $_unit is already running."
+  fi
+  if (( _need_link )); then
+    note "DETECTED: $_rc_conf does not resolve to the stub ($_stub) — the host + every VM bypass resolved."
+    if (( DRY_RUN )); then
+      note "[DRY-RUN] would: back up $_rc_conf and symlink it to $_stub"
+    else
+      backup_file "$_rc_conf"
+      ln -sfn "$_stub" "$_rc_conf"
+      say "  ✔ $_rc_conf -> $_stub (the previous file was backed up first)."
+    fi
+  else
+    say "  ✔ $_rc_conf already points at the resolved stub."
+  fi
+  # (4) dnsmasq re-read — ONLY when something actually changed (a HUP makes
+  # dnsmasq re-read resolv.conf; VM-safe: no net-destroy, leases stay).
+  if (( ! DRY_RUN )) && (( _need_start || _need_link )); then
+    if have_cmd pgrep; then
+      for _pid in $(pgrep -f 'dnsmasq .*--conf-file=.*/libvirt/dnsmasq/' 2>/dev/null || true); do
+        if kill -HUP "$_pid" 2>/dev/null; then _hup_n=$((_hup_n+1)); fi
+      done
+    fi
+    if (( _hup_n > 0 )); then
+      say "  ✔ Signalled libvirt's dnsmasq ($_hup_n) to re-read resolv.conf (running VMs keep their leases)."
+    else
+      note "No libvirt dnsmasq running right now — the next network/VM start picks up the new chain."
+    fi
+    command -v logger >/dev/null 2>&1 && logger -t vfio-dynamic -- "vm-dns: resolved-stub chain ensured (start=$_need_start relink=$_need_link dnsmasq-hup=$_hup_n)" 2>/dev/null || true
+    if systemctl is-active --quiet NetworkManager 2>/dev/null; then
+      note "NOTE: NetworkManager is active — if it ever flips $_rc_conf back, make it permanent:"
+      note "      printf '[main]\ndns=systemd-resolved\n' > /etc/NetworkManager/conf.d/90-dns-resolved.conf"
+      note "      sudo systemctl restart NetworkManager"
+    fi
+  fi
+  return 0
+}
+
 # Install the live-attach (hotplug GPU) workflow (R44: recognition + device
 # fragments — replaces the R41/R42 frozen-full-domain-XML switch):
 # 1. For each shut-off guest-GPU VM that has the GPU in its XML (OR an existing
@@ -18384,6 +18505,10 @@ GAPYEOF
       # (idempotent). R105: no explicit size — the effective size is resolved
       # inside (the user's shmem-size choice is respected).
       _install_looking_glass_defaults
+      # R129: detect + fix the VM DNS chain (idempotent — ONE ✔ line when
+      # already correct; starts resolved + relinks resolv.conf to the stub
+      # ONLY when the detection says it is needed).
+      ensure_resolved_stub_dns
       say "Regenerated $BIND_SCRIPT (bind logic for the live-attach helper)"
       return 0
     fi
@@ -18430,6 +18555,11 @@ GAPYEOF
   # effective size is resolved inside (the user's shmem-size choice is
   # respected, never stomped back to 64MB).
   _install_looking_glass_defaults
+
+  # R129: detect + fix the VM DNS chain (idempotent — ONE ✔ line when already
+  # correct; starts resolved + relinks resolv.conf to the stub ONLY when the
+  # detection says it is needed).
+  ensure_resolved_stub_dns
 
   say
   if (( ENABLE_COLOR )); then

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R126 — bumped on every change; the full history is in changelog.md.
+# Revision: R130 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -1231,7 +1231,57 @@ SCRIPT_NAME="$(basename "$0")"
 # no network bounce, leases live). A fully-correct host gets ONE green ✔
 # line and nothing is touched. Paths/unit overridable for the regression
 # sandbox (VFIO_RESOLV_CONF / VFIO_RESOLVED_STUB / VFIO_RESOLVED_UNIT).
-SCRIPT_REVISION="R129"
+# R130 (the live report: `vfio --install-looking-glass-client --no-tui` on a
+# fresh SparkyLinux/Debian host installed EVERY apt build dependency green
+# and then died at "ERROR: git is not installed. Cannot clone the Looking
+# Glass source." — git simply was not on the machine; dpkg showed it was
+# only installed manually an hour later): the Looking Glass source-compile
+# path now treats git + cmake as AUTO-INSTALLED build prerequisites.
+# (1) git is added to EVERY distro's up-front build-dep list (apt / pacman —
+# where base-devel does NOT include git / zypper / xbps / emerge:
+# dev-vcs/git; the dnf list already had it — the live apt gap).
+# (2) New _lg_ensure_build_cmds (the R59/R60/R61 ensure_* pattern, LG-scoped):
+# when git or cmake is missing at compile time it auto-installs them via the
+# ALREADY-DETECTED $_lg_pm with NO prompts and the have_cmd RE-CHECK as the
+# success criterion — so a partially-failed up-front dep install (offline /
+# repo error) can no longer kill the build with a bare hard abort; the old
+# per-command error now only fires AFTER a failed auto-install, with the
+# exact manual command.
+# R130 part 2 (the live follow-up WHILE the round was in flight: the SAME
+# install's cmake configure then died on 'libpipewire-0.3' — a module the
+# curated table knows, but one NO up-front list installed on apt hosts: the
+# R48j-cross round added the PipeWire/PulseAudio/samplerate audio deps to
+# dnf/zypper/xbps and MISSED apt/pacman/emerge. The R48j-selfheal DID catch
+# it live — one heal round auto-installed libpipewire-0.3-dev + libpulse-dev
+# + libsamplerate0-dev, attempt 2 configured clean, ninja built 269/269 and
+# the binary landed — but the operator sees the scary FIRST-attempt cmake
+# error mid-run, and every fresh host pays it): (3) the audio deps are added
+# to the apt (libpipewire-0.3-dev libpulse-dev libsamplerate0-dev), pacman
+# (pipewire libpulse) and emerge (media-video/pipewire media-libs/libpulse)
+# up-front lists — full six-distro parity. (4) The self-heal no longer needs
+# a SCRIPT UPDATE for each new Looking Glass release: modules missing from
+# the curated table are now rescued with per-PM NAMING-CONVENTION candidate
+# packages (lib<mod>-dev / <mod>-devel / stem variants — see
+# _lg_module_candidate_names), each tried ALONE (a multi-name PM transaction
+# is all-or-nothing) and VERIFIED via pkg-config before it counts, with the
+# provider-search hint when nothing resolves — the "every new LG update the
+# compile breaks until the script is updated" cycle is over. (5) Step 2/4
+# now says up front that a first-attempt missing-package error is EXPECTED
+# and self-heals, so the raw cmake error no longer reads as a failure.
+# R130 part 3 (the live run-2 forensics — the heal FIRED but the operator
+# still had to install libpipewire-0.3-dev by hand): three robustness holes
+# in the heal chain closed. (6) _lg_install_pkgs is now SUDO-AWARE (the
+# R58/R59/R60/R61 ensure_* contract — a non-root heal invocation used to run
+# apt/dnf/zypper bare and fail on the lock, swallowed into the wrong
+# diagnosis). (7) A FAILED package-manager round is now reported as itself
+# ("the auto-install itself FAILED (rc=N)"), never masquerading as the
+# "did not provide their .pc file" message. (8) The build log must be
+# WRITABLE before the compile starts (new _ensure_lg_writable_build_log —
+# real-open probe, per-uid fallback log): a foreign-owned /tmp log from a
+# previous sudo run made every tee fail and the parser read the STALE
+# previous-attempt log, going honestly blind ("no missing pkg-config module
+# identified") — sandbox-reproduced end-to-end before the fix.
+SCRIPT_REVISION="R130"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -22638,10 +22688,12 @@ install_looking_glass_client() {
       # R48j-cross: aligned with the official Looking Glass wiki Arch client-build
       # list (libgl/libegl instead of sdl2; + ttf-dejavu + libsamplerate for audio)
       # + fuse3 (the bleeding-edge master CMakeLists requires it).
-      run pacman -S --noconfirm --needed base-devel cmake gcc pkgconf \
+      # R130: git added (base-devel does NOT include git on Arch) + the audio
+      # deps (pipewire libpulse — same R130 part-2 parity gap as apt).
+      run pacman -S --noconfirm --needed base-devel cmake gcc pkgconf git \
         libgl libegl fontconfig spice-protocol make nettle binutils \
         libxi libxinerama libxss libxcursor libxpresent libxkbcommon \
-        wayland-protocols ttf-dejavu libsamplerate fuse3 || true
+        wayland-protocols pipewire libpulse ttf-dejavu libsamplerate fuse3 || true
       local _aur_user="${SUDO_USER:-}"
       if [[ -n "$_aur_user" && "$_aur_user" != "root" ]] && command -v yay >/dev/null 2>&1; then
         run sudo -u "$_aur_user" yay -S --noconfirm --needed looking-glass && _ok=1
@@ -22666,9 +22718,18 @@ install_looking_glass_client() {
       note "Installing Looking Glass client build dependencies (Debian/Ubuntu — apt shows download progress)..."
       # R48j-cross: libfuse3-dev added (the bleeding-edge master CMakeLists
       # requires fuse3>=3.10 via pkg_check_modules).
-      run apt-get install -y build-essential pkg-config binutils-dev cmake \
+      # R130: git added — the clone needs it and the pre-R130 apt list omitted
+      # it entirely (the live git-less Debian/SparkyLinux failure).
+      # R130 (part 2): the B7+ client's PipeWire/PulseAudio audio path is a
+      # REQUIRED pkg_check_modules on current master (audiodevs/PipeWire) —
+      # the R48j-cross round added pipewire/pulse/samplerate to dnf/zypper/
+      # xbps but MISSED apt (the live first-attempt cmake failure on
+      # libpipewire-0.3; the self-heal rescued it, but every fresh host paid
+      # the scary error). Full six-distro parity now.
+      run apt-get install -y build-essential pkg-config binutils-dev cmake git \
         ninja-build fonts-freefont-ttf libsdl2-dev libsdl2-ttf-dev \
         libspice-protocol-dev libfontconfig1-dev libgmp-dev libfuse3-dev \
+        libpipewire-0.3-dev libpulse-dev libsamplerate0-dev \
         libwayland-dev wayland-protocols libx11-dev libxext-dev libxfixes-dev \
         libxi-dev libxinerama-dev libxss-dev libxcursor-dev libxpresent-dev \
         libxkbcommon-dev libglvnd-dev libegl1-mesa-dev || true
@@ -22686,7 +22747,8 @@ install_looking_glass_client() {
       # superset; Leap may lack a few — the || true keeps a missing package from
       # aborting the whole install). Includes pipewire + pulseaudio + libsamplerate
       # for audio, libdecor for GNOME-on-Wayland, + fuse3-devel.
-      run zypper --non-interactive install binutils-devel make cmake \
+      # R130: git added (the clone prerequisite; missing from the wiki list).
+      run zypper --non-interactive install binutils-devel make cmake git \
         fontconfig-devel spice-protocol-devel libX11-devel libnettle-devel \
         wayland-protocols-devel libconfig-devel libXi-devel libXss-devel \
         libXinerama-devel libXcursor-devel \
@@ -22707,7 +22769,8 @@ install_looking_glass_client() {
       # R48j-cross: the official Looking Glass wiki Void list (required + the
       # optional X11/wayland/audio/libdecor/font sets, since the compile enables
       # those features by default) + fuse3-devel.
-      run xbps-install -Sy cmake libglvnd-devel fontconfig-devel gmp-devel \
+      # R130: git added (the clone prerequisite; missing from the wiki list).
+      run xbps-install -Sy cmake git libglvnd-devel fontconfig-devel gmp-devel \
         spice-protocol make nettle-devel pkg-config binutils-devel \
         libX11-devel libXfixes-devel libXi-devel libXinerama-devel \
         libXScrnSaver-devel libXcursor-devel libXpresent-devel \
@@ -22727,9 +22790,11 @@ install_looking_glass_client() {
       # R48j-cross: the official Looking Glass wiki Gentoo list. Gentoo builds
       # from source so this also pulls the toolchain; libsamplerate for audio,
       # + sys-fs/fuse:3 (the bleeding-edge master CMakeLists requires fuse3).
-      run emerge sys-devel/binutils dev-util/cmake media-fonts/freefonts \
+      # R130: dev-vcs/git added (the clone prerequisite; Gentoo's category-
+      # qualified name — the bare 'git' does not exist for emerge).
+      run emerge sys-devel/binutils dev-util/cmake dev-vcs/git media-fonts/freefonts \
         app-emulation/spice-protocol media-libs/fontconfig dev-libs/nettle \
-        media-libs/libsamplerate media-libs/glu x11-libs/libXpresent \
+        media-libs/libsamplerate media-video/pipewire media-libs/libpulse media-libs/glu x11-libs/libXpresent \
         media-libs/libglvnd x11-libs/libxkbcommon dev-libs/wayland-protocols \
         gui-libs/libdecor sys-fs/fuse:3 || true
       _lg_compile_from_source && _ok=1 || _ok=0
@@ -23014,18 +23079,94 @@ _lg_pkg_to_distro_pkg() {
 # R48j-cross: Install one or more packages via the detected package manager.
 # $1 = pm (dnf/pacman/apt-get/zypper/xbps-install/emerge), $2.. = packages.
 # Best-effort: returns the PM's exit code. Honors DRY_RUN via `run`.
+# R130 (part 3): SUDO-AWARE — the R58/R59/R60/R61 ensure_* contract, applied
+# to the LG self-heal's installer: when the current invocation is NOT root
+# and sudo exists, the PM runs under sudo (a bare non-root apt/dnf/zypper
+# fails on the dpkg lock / repo metadata and the heal used to swallow that
+# into the misleading "did not provide their .pc file" verify message).
+# No-op when already root (the normal --install-looking-glass-client path).
 _lg_install_pkgs() {
   local _pm="$1"; shift
   [[ -n "${1:-}" ]] || return 0
+  local _sudo=""
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]] && have_cmd sudo; then
+    _sudo="sudo"
+  fi
+  # shellcheck disable=SC2086 # intentional word-split in every branch: _sudo is empty or exactly "sudo"
   case "$_pm" in
-    dnf) run dnf install -y "$@" ;;
-    pacman) run pacman -S --noconfirm --needed "$@" ;;
-    apt-get) run apt-get install -y "$@" ;;
-    zypper) run zypper --non-interactive install "$@" ;;
-    xbps-install) run xbps-install -Sy "$@" ;;
-    emerge) run emerge "$@" ;;
+    dnf) run $_sudo dnf install -y "$@" ;;
+    pacman) run $_sudo pacman -S --noconfirm --needed "$@" ;;
+    apt-get) run $_sudo apt-get install -y "$@" ;;
+    zypper) run $_sudo zypper --non-interactive install "$@" ;;
+    xbps-install) run $_sudo xbps-install -Sy "$@" ;;
+    emerge) run $_sudo emerge "$@" ;;
     *) note "WARN: unknown package manager '$_pm'; cannot auto-install: $*"; return 1 ;;
   esac
+}
+
+# R130: convention-candidate package names for a pkg-config module the curated
+# table does NOT know (a NEW Looking Glass master dependency — the live
+# "every new LG update the compile breaks until the script is updated" class).
+# Prints one candidate per line for the caller to word-split; the candidates
+# follow each distro family's dev-package naming convention:
+#   apt-get:      lib<mod>-dev / <mod>-dev / stem variants (libpipewire-0.3 ->
+#                 libpipewire-0.3-dev)
+#   dnf/zypper/   <mod>-devel / lib<mod>-devel / stem variants (libpipewire-
+#   xbps-install: 0.3 -> pipewire-devel)
+#   pacman:       <mod> / lib<mod> / stem variants (libpipewire-0.3 ->
+#                 pipewire)
+#   emerge:       NONE (category-qualified atoms cannot be guessed — the
+#                 provider-search hint is printed instead)
+# Every candidate is tried ALONE and VERIFIED via pkg-config by the caller
+# (_lg_install_candidates_for_module), so a wrong guess costs one package-
+# manager roundtrip and never a broken state.
+_lg_module_candidate_names() {
+  local _pm="$1" _mod="$2" _base _nolib _stem
+  _base="${_mod%%[<>=]*}"   # strip a version constraint (fuse3>=3.10 -> fuse3)
+  _nolib="${_base#lib}"      # libpipewire-0.3 -> pipewire-0.3
+  _stem="${_base%%-*}"       # libpipewire-0.3 -> libpipewire
+  case "$_pm" in
+    apt-get)
+      printf '%s\n' "lib${_base}-dev" "${_base}-dev" "lib${_nolib}-dev" "lib${_stem#lib}-dev" ;;
+    dnf|zypper|xbps-install)
+      printf '%s\n' "${_base}-devel" "lib${_base}-devel" "${_nolib}-devel" "${_stem#lib}-devel" ;;
+    pacman)
+      printf '%s\n' "${_base}" "lib${_base}" "${_nolib}" "${_stem#lib}" ;;
+    *) return 0 ;;
+  esac
+}
+
+# R130: try each convention candidate package for an unmapped pkg-config
+# module, ONE at a time (a multi-name transaction is all-or-nothing on every
+# PM — one nonexistent name fails the whole install), verifying after each
+# successful install that pkg-config can actually see the module before the
+# candidate counts (the R67 lesson: a package can install fine without
+# shipping the module's .pc file). Returns 0 when the module is resolved,
+# 1 when no candidate resolved it (the caller prints the provider-search
+# hint). $1 = pm, $2 = module, $3.. = candidates.
+_lg_install_candidates_for_module() {
+  local _pm="$1" _mod="$2"; shift 2
+  local _cand _tried=""
+  for _cand in "$@"; do
+    [[ -n "$_cand" ]] || continue
+    case " $_tried " in *" $_cand "*) continue ;; esac
+    _tried="${_tried} ${_cand}"
+    note "  Trying candidate package '$_cand' for module '$_mod'..."
+    if _lg_install_pkgs "$_pm" "$_cand"; then
+      if ! command -v pkg-config >/dev/null 2>&1; then
+        note "  pkg-config unavailable to verify — assuming '$_cand' provides '$_mod'."
+        return 0
+      fi
+      if pkg-config --exists "$_mod" >/dev/null 2>&1; then
+        note "  ✔ '$_cand' provides '$_mod' — resolved."
+        return 0
+      fi
+      note "  '$_cand' installed but pkg-config still cannot find '$_mod' — next candidate."
+    else
+      note "  '$_cand' is not an installable package name — next candidate."
+    fi
+  done
+  return 1
 }
 
 # R48j-cross: Extract the missing pkg-config module names from a cmake log.
@@ -23060,6 +23201,15 @@ _lg_extract_missing_modules() {
 _lg_cmake_with_retry() {
   local _bdir="$1" _gen="$2"; shift 2
   local _attempt=0 _max=3 _missing _pkgs _mod _pkg
+  # R130 (part 3): the writable-log gate ALSO runs here — the caller
+  # (_lg_compile_from_source) already gates, but this function is the one
+  # that parses the log: called standalone against a foreign-owned log it
+  # would tee-fail and parse the STALE previous attempt (sandbox-proven
+  # blindness). Idempotent: an already-writable log passes the probe in
+  # microseconds.
+  if ! _ensure_lg_writable_build_log; then
+    return 1
+  fi
   while (( _attempt < _max )); do
     _attempt=$((_attempt + 1))
     : >"$LG_BUILD_LOG" 2>/dev/null || true
@@ -23077,19 +23227,57 @@ _lg_cmake_with_retry() {
       _miss_disp="${_miss_disp:+$_miss_disp }$_mod"
     done
     note "cmake configure failed (attempt $_attempt/$_max); missing pkg-config module(s): $_miss_disp"
+    local _unmapped="" _unmapped_fail=""
     _pkgs=""
     for _mod in $_missing; do
       _pkg="$(_lg_pkg_to_distro_pkg "$_mod" "${_lg_pm:-}")"
-      [[ -n "$_pkg" ]] && _pkgs="${_pkgs:+$_pkgs }$_pkg"
+      if [[ -n "$_pkg" ]]; then
+        _pkgs="${_pkgs:+$_pkgs }$_pkg"
+      else
+        _unmapped="${_unmapped:+$_unmapped }$_mod"
+      fi
     done
-    if [[ -z "$_pkgs" ]]; then
+    # R130: modules the curated table does not know (a NEW Looking Glass
+    # master dependency) are no longer a dead end — rescue them with the
+    # distro's NAMING-CONVENTION candidate packages, each tried alone and
+    # verified via pkg-config before it counts. This is what ends the "every
+    # new LG update the compile breaks until the script is updated" cycle:
+    # an unknown module now self-heals the same way a known one does.
+    if [[ -n "$_unmapped" ]]; then
+      note "No curated package mapping for: $_unmapped — trying distro naming-convention candidate(s) (each verified via pkg-config)..."
+      for _mod in $_unmapped; do
+        # shellcheck disable=SC2046,SC2086 # intentional word-split: the candidates are a space-joined list
+        if ! _lg_install_candidates_for_module "${_lg_pm:-}" "$_mod" $(_lg_module_candidate_names "${_lg_pm:-}" "$_mod"); then
+          _unmapped_fail="${_unmapped_fail:+$_unmapped_fail }$_mod"
+        fi
+      done
+      if [[ -n "$_unmapped_fail" ]]; then
+        note "ERROR: could not resolve module(s) '$_unmapped_fail' to an installable ${_lg_pm:-<unknown package manager>} package (curated table + convention candidates)."
+        note "       Find the real provider, install it manually, and re-run, e.g.:"
+        note "         dnf provides 'pkgconfig(<module>)'  |  zypper se --provides 'pkgconfig(<module>)'  |  apt-file search <module>.pc  |  pacman -F <module>.pc"
+        return 1
+      fi
+    fi
+    if [[ -z "$_pkgs" && -z "$_unmapped" ]]; then
       note "ERROR: could not map missing module(s) to a distro package for '${_lg_pm:-<unknown package manager>}'."
       note "       Missing: $_miss_disp. Install the matching dev package(s) manually and re-run."
       return 1
     fi
-    note "Auto-installing missing build dependency(ies) via ${_lg_pm:-<unknown>}: $_pkgs"
-    # shellcheck disable=SC2086 # intentional word-split: _pkgs is a space-joined package list
-    _lg_install_pkgs "${_lg_pm:-}" $_pkgs || true
+    if [[ -n "$_pkgs" ]]; then
+      note "Auto-installing missing build dependency(ies) via ${_lg_pm:-<unknown>}: $_pkgs"
+      # R130 (part 3): the install rc is CAPTURED now — a FAILED package-
+      # manager round (dpkg lock held / offline / repo error / permission) is
+      # reported as itself, instead of masquerading below as the misleading
+      # "mapped package(s) did not provide their .pc file" (the live run-2
+      # class: the heal fired, the apt round failed, and the operator only
+      # saw the raw cmake error + a wrong diagnosis).
+      local _inst_rc=0
+      # shellcheck disable=SC2086 # intentional word-split: _pkgs is a space-joined package list
+      _lg_install_pkgs "${_lg_pm:-}" $_pkgs || _inst_rc=$?
+      if (( _inst_rc != 0 )); then
+        note "WARN: the auto-install itself FAILED (rc=$_inst_rc — see the package-manager output above: offline / repo error / dpkg lock held / permissions)."
+      fi
+    fi
     # R67: VERIFY the install actually resolved the module(s) — installing the
     # mapped package is useless when it does not ship the module's .pc file
     # (the live egl case: zypper's libglvnd-devel — the then-mapping — was
@@ -23127,6 +23315,87 @@ _lg_cmake_with_retry() {
   return 1
 }
 
+# R130 (part 3): ensure the Looking Glass build log is WRITABLE before the
+# compile starts — the failure class PROVEN in a sandbox repro: a root-owned
+# $LG_BUILD_LOG from a previous sudo run + a later invocation that cannot
+# open it (permissions, or fs.protected_regular denying a foreign-owned /tmp
+# append EVEN FOR ROOT — the R87 class) made every `tee -a` fail, the
+# self-heal parser then read the STALE previous-attempt log, found no
+# missing-module block, and honestly reported "no missing pkg-config module
+# identified" while the real error scrolled past — the heal went BLIND.
+# Probes the REAL open (the R87 discipline: -w lies); on failure falls back
+# to a per-uid log so a stale foreign-owned file can never wedge the
+# self-heal; when NOTHING is writable it refuses up front (an honest failure
+# beats a fake no-heal). Best-effort, reassigns LG_BUILD_LOG on the fallback.
+_ensure_lg_writable_build_log() {
+  if { : >>"$LG_BUILD_LOG"; } 2>/dev/null; then
+    return 0
+  fi
+  local _fb_log
+  _fb_log="$LG_BUILD_LOG.$(id -u)"
+  if { : >>"$_fb_log"; } 2>/dev/null; then
+    note "WARN: $LG_BUILD_LOG is not writable (a previous run left it owned by another user) — this build logs to $_fb_log instead (the self-heal parses THAT log)."
+    LG_BUILD_LOG="$_fb_log"
+    return 0
+  fi
+  note "ERROR: neither $LG_BUILD_LOG nor $_fb_log is writable — the build log + the cmake self-heal parser need one writable log."
+  return 1
+}
+
+# R130: AUTO-INSTALL the Looking Glass source build's two COMMAND prerequisites
+# (git — the clone; cmake — the configure) when either is missing, instead of
+# the old hard abort. The live case: a fresh Debian/SparkyLinux host ran
+# --install-looking-glass-client, the apt branch installed every listed build
+# dependency green — and then the compile died at "ERROR: git is not installed"
+# because the apt list simply never contained git (the dnf list did; dpkg
+# showed git was only installed manually an hour later). Same contract as the
+# R59/R60/R61 ensure_* helpers: NO prompts; uses the package manager the
+# caller ALREADY detected ($_lg_pm — set by install_looking_glass_client
+# before the compile path runs); the have_cmd RE-CHECK is the success
+# criterion (a PM can exit 0 without the binary landing on PATH — the R60
+# lesson). Package names: 'git' and 'cmake' on every supported distro EXCEPT
+# Gentoo (dev-vcs/git, dev-util/cmake). Returns 0 when both commands are
+# available (before OR after the auto-install), 1 with the exact manual
+# command when they could not be made available.
+_lg_ensure_build_cmds() {
+  local _need=""
+  have_cmd git || _need="git"
+  have_cmd cmake || _need="${_need:+$_need }cmake"
+  [[ -n "$_need" ]] || return 0
+  if (( DRY_RUN )); then
+    note "DRY-RUN: build command(s) missing: $_need — a real run would auto-install them via ${_lg_pm:-<unknown package manager>}."
+    return 1
+  fi
+  if [[ -z "${_lg_pm:-}" ]]; then
+    note "ERROR: build command(s) missing ($_need) and no package manager was detected to auto-install them."
+    return 1
+  fi
+  # Map each missing command to its distro package (Gentoo needs the
+  # category-qualified atom; every other PM ships the bare name).
+  local _cmd _pkgs=""
+  for _cmd in $_need; do
+    case "$_cmd" in
+      git)   if [[ "$_lg_pm" == "emerge" ]]; then _pkgs="${_pkgs:+$_pkgs }dev-vcs/git"; else _pkgs="${_pkgs:+$_pkgs }git"; fi ;;
+      cmake) if [[ "$_lg_pm" == "emerge" ]]; then _pkgs="${_pkgs:+$_pkgs }dev-util/cmake"; else _pkgs="${_pkgs:+$_pkgs }cmake"; fi ;;
+    esac
+  done
+  note "Build command(s) missing: $_need — auto-installing via $_lg_pm (no prompt): $_pkgs"
+  # shellcheck disable=SC2086 # intentional word-split: _pkgs is a space-joined package list
+  _lg_install_pkgs "$_lg_pm" $_pkgs || true
+  # The RE-CHECK is the success criterion (a PM can exit 0 without the
+  # binary actually landing on PATH).
+  local _still=""
+  have_cmd git || _still="git"
+  have_cmd cmake || _still="${_still:+$_still }cmake"
+  if [[ -n "$_still" ]]; then
+    note "ERROR: the auto-install did not make $_still available (offline / repo error / package unavailable)."
+    note "       Install it manually and re-run, e.g.: sudo $_lg_pm install $_pkgs"
+    return 1
+  fi
+  say "  $_need installed and available — continuing with the Looking Glass source build."
+  return 0
+}
+
 _lg_compile_from_source() {
   local _src="/tmp/looking-glass-setup-src"
   local _build="$_src/client/build"
@@ -23136,12 +23405,18 @@ _lg_compile_from_source() {
     note "[DRY-RUN] would: git clone --recurse-submodules gnif/LookingGlass + cmake + make + install to $LG_CLIENT_BIN"
     return 0
   fi
-  if ! have_cmd git; then
-    note "ERROR: git is not installed. Cannot clone the Looking Glass source."
+  # R130: git + cmake are AUTO-INSTALLED when missing (the up-front dep lists
+  # install them together with everything else, but a partially-failed dep
+  # install — or a list that simply omitted git, the live apt case — must not
+  # kill the build with a bare hard abort). The old per-command error is now
+  # only the honest failure AFTER a failed auto-install.
+  if ! _lg_ensure_build_cmds; then
+    note "ERROR: the Looking Glass source build requires git (clone) + cmake (configure); they could not be made available — see above."
     return 1
   fi
-  if ! have_cmd cmake; then
-    note "ERROR: cmake is not installed. Cannot configure the build."
+  # R130 (part 3): the log writability gate runs BEFORE anything tees into it
+  # (clone, cmake, make) so the self-heal can never parse a stale log.
+  if ! _ensure_lg_writable_build_log; then
     return 1
   fi
   : >"$LG_BUILD_LOG" 2>/dev/null || true
@@ -23159,6 +23434,13 @@ _lg_compile_from_source() {
     _gen="Ninja"; _builder="ninja"
   fi
   note "Step 2/4: Configuring build (cmake -G $_gen — auto-installs missing deps + retries)..."
+  # R130 (part 2): the live report pasted the FIRST attempt's raw cmake error
+  # as a failure — while the self-heal behind it was mid-rescue (the run
+  # completed green). Say up front that a missing-package error on the first
+  # attempt is EXPECTED and heals, so the scary block no longer reads as a
+  # failed install.
+  note "      NOTE: if cmake below reports a missing package, that is EXPECTED on the"
+  note "      first attempt — the script auto-installs it and retries (up to 3 attempts)."
   # R48j-cross: self-healing cmake — on a missing pkg-config module failure,
   # parse the error, map the module(s) to distro packages, auto-install them via
   # $_lg_pm (set by the caller in install_looking_glass_client), and retry.

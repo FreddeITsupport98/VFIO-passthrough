@@ -4022,7 +4022,11 @@ fi
 # /etc/resolv.conf, and the host's resolved.conf was INERT (resolved not
 # running; resolv.conf was NetworkManager's). Locks for the detect-only-
 # what's-wrong helper + its wiring into BOTH install_live_attach paths.
-assert_contains_file "R129 revision bumped to R129" 'SCRIPT_REVISION="R129"' "$VFIO_SCRIPT"
+# R130 lockstep: the revision moved on to R130 — this older lock is now
+# value-agnostic (the R128 precedent; the CURRENT revision value is locked
+# by the newest round's assert in the looking-glass suite — the R130
+# touched area — so a future bump can never stale this one again).
+assert_contains_file "R129+ SCRIPT_REVISION is defined" 'SCRIPT_REVISION="R' "$VFIO_SCRIPT"
 assert_contains_file "R129 ensure_resolved_stub_dns helper defined" 'ensure_resolved_stub_dns() {' "$VFIO_SCRIPT"
 assert_contains_file "R129 detection: unit installed check" 'systemctl cat "$_unit"' "$VFIO_SCRIPT"
 assert_contains_file "R129 detection: resolved-running check" 'systemctl is-active --quiet "$_unit"' "$VFIO_SCRIPT"

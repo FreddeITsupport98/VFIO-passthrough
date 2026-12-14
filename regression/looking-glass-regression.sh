@@ -448,7 +448,19 @@ fi
 # flip, the honest define failure, the maintenance-aware _lg_apply_to_vm
 # signature, and the define-safe none-conversion internals.
 assert_contains_file "R127 _vm_maintenance_on helper defined" '_vm_maintenance_on() {' "$VFIO_SCRIPT"
-assert_contains_file "R127 revision bumped to R127" 'SCRIPT_REVISION="R127"' "$VFIO_SCRIPT"
+# R130 lockstep: the revision lock is now VALUE-AGNOSTIC (the R128 precedent
+# in live-attach-regression.sh) — it was left asserting the literal R127 by
+# the R127 round and went stale the moment R128/R129 bumped the revision
+# (this suite was skipped those rounds, so it never fired — and CI runs it
+# on every push). Same intent, future-proof form; the CURRENT value is
+# hard-locked by the newest round's assert (the R130 block below).
+_r_rev_val="$(sed -n 's/^SCRIPT_REVISION="\(R[0-9][0-9]*\)"$/\1/p' "$VFIO_SCRIPT")"
+if [[ -n "$_r_rev_val" ]]; then
+  printf 'PASS: revision constant defined and well-formed (%s)\n' "$_r_rev_val"
+else
+  printf 'FAIL: SCRIPT_REVISION missing or malformed\n' >&2
+  record_failure "revision constant defined and well-formed"
+fi
 assert_contains_file "R127 maintenance preflight banner in install_looking_glass" 'MAINTENANCE MODE IS ON (VMs below)' "$VFIO_SCRIPT"
 assert_contains_file "R127 per-VM maintenance notice" 'MAINTENANCE MODE IS ON — the GPU is away' "$VFIO_SCRIPT"
 assert_contains_file "R127 maintenance flips the display to the virtio boot display" 'flipping the display to the VIRTIO boot display' "$VFIO_SCRIPT"
@@ -480,6 +492,7 @@ if _vm_maintenance_on win11; then
 else
   printf 'PASS: R127 _vm_maintenance_on false without the flag (maintenance OFF)\n'
 fi
+# shellcheck disable=SC2034 # restore the default for any later sourced-function use
 VFIO_DYNAMIC_DIR="/var/lib/vfio-dynamic"
 
 # Functional B: the none-conversion is DEFINE-SAFE. The live bug: maintenance
@@ -864,6 +877,162 @@ assert_contains_file "R48j-selfheal apt branch sets _lg_pm=apt-get" '_lg_pm="apt
 assert_contains_file "R48j-selfheal zypper branch sets _lg_pm=zypper" '_lg_pm="zypper"' "$VFIO_SCRIPT"
 assert_contains_file "R48j-selfheal xbps branch sets _lg_pm=xbps-install" '_lg_pm="xbps-install"' "$VFIO_SCRIPT"
 assert_contains_file "R48j-selfheal emerge branch sets _lg_pm=emerge" '_lg_pm="emerge"' "$VFIO_SCRIPT"
+
+# ===================== R130: git/cmake auto-install for the source build =====================
+# The live case: `vfio --install-looking-glass-client --no-tui` on a fresh
+# SparkyLinux/Debian host installed every apt build dep green and then died
+# at the compile's hard "ERROR: git is not installed" abort — the apt list
+# simply never contained git (dpkg: git was only installed manually an hour
+# later). R130: git is in EVERY distro's up-front dep list, and the new
+# _lg_ensure_build_cmds auto-installs git + cmake via the detected $_lg_pm at
+# compile time (the R59/R60/R61 ensure_* pattern: no prompts, have_cmd
+# re-check as the success criterion, the exact manual command on failure).
+assert_contains_file "R130 revision bumped to R130" 'SCRIPT_REVISION="R130"' "$VFIO_SCRIPT"
+assert_contains_file "R130 _lg_ensure_build_cmds helper defined" '_lg_ensure_build_cmds() {' "$VFIO_SCRIPT"
+assert_contains_file "R130 compile calls the ensure helper before any hard abort" 'if ! _lg_ensure_build_cmds; then' "$VFIO_SCRIPT"
+assert_not_contains_file "R130 old bare git abort is gone" 'ERROR: git is not installed. Cannot clone the Looking Glass source.' "$VFIO_SCRIPT"
+assert_not_contains_file "R130 old bare cmake abort is gone" 'ERROR: cmake is not installed. Cannot configure the build.' "$VFIO_SCRIPT"
+assert_contains_file "R130 apt build-dep list includes git" 'binutils-dev cmake git' "$VFIO_SCRIPT"
+assert_contains_file "R130 pacman build-dep list includes git (base-devel has no git)" 'base-devel cmake gcc pkgconf git' "$VFIO_SCRIPT"
+assert_contains_file "R130 zypper build-dep list includes git" 'binutils-devel make cmake git' "$VFIO_SCRIPT"
+assert_contains_file "R130 xbps build-dep list includes git" 'cmake git libglvnd-devel' "$VFIO_SCRIPT"
+assert_contains_file "R130 emerge build-dep list includes dev-vcs/git (category-qualified)" 'dev-util/cmake dev-vcs/git' "$VFIO_SCRIPT"
+assert_contains_file "R130 helper re-checks availability after the install (the R60 lesson)" 'the auto-install did not make $_still available' "$VFIO_SCRIPT"
+assert_contains_file "R130 helper gives the exact manual command on failure" 'Install it manually and re-run' "$VFIO_SCRIPT"
+
+# Functional: drive the LIVE helper with stubs (a subshell — no real package
+# installs, and the stubs never leak into this shell). Case 1: git+cmake
+# missing -> ONE stub install round makes them available -> rc 0; case 2:
+# both present -> instant no-op (zero further install rounds); case 3: the
+# install fails -> the helper must REFUSE (rc 1); case 4: DRY_RUN -> the
+# helper must refuse without installing. Exit codes: 1/2 = case-1/case-2
+# path failed, 3 = case-3 INCORRECTLY succeeded, 4/5 = install-round count
+# wrong, 6 = case-4 INCORRECTLY succeeded.
+_r130_func_rc=0
+(
+  _r130_bin="$tmp_dir/r130bin"; mkdir -p "$_r130_bin"
+  have_cmd() { [[ -f "$_r130_bin/$1" ]]; }
+  note() { :; }
+  say() { :; }
+  # shellcheck disable=SC2034 # read by the sourced _lg_ensure_build_cmds
+  DRY_RUN=0
+  _lg_pm="apt-get"
+  _r130_installs=0
+  _lg_install_pkgs() { _r130_installs=$((_r130_installs + 1)); local _p; shift; for _p in "$@"; do : >"$_r130_bin/$_p"; done; return 0; }
+  _lg_ensure_build_cmds || exit 1
+  [[ "$_r130_installs" -eq 1 ]] || exit 4
+  _lg_ensure_build_cmds || exit 2
+  [[ "$_r130_installs" -eq 1 ]] || exit 5
+  rm -f "$_r130_bin/git" "$_r130_bin/cmake"
+  _lg_install_pkgs() { return 1; }
+  _lg_ensure_build_cmds && exit 3
+  # shellcheck disable=SC2034 # read by the sourced _lg_ensure_build_cmds
+  DRY_RUN=1
+  _lg_ensure_build_cmds && exit 6
+  exit 0
+) || _r130_func_rc=$?
+case "$_r130_func_rc" in
+  0) printf 'PASS: R130 _lg_ensure_build_cmds functional (install / no-op / refusal / dry-run)\n' ;;
+  *) printf 'FAIL: R130 _lg_ensure_build_cmds functional rc=%d (1=install-path, 2=no-op-path, 3=failed-install-refusal-missing, 4/5=install-round count, 6=dry-run-refusal-missing)\n' "$_r130_func_rc" >&2
+     record_failure "R130 _lg_ensure_build_cmds functional (install / no-op / refusal / dry-run)" ;;
+esac
+
+# ---- R130 part 2: the audio-dep parity + the unknown-module candidate rescue ----
+# The live follow-up: the same install's cmake died on 'libpipewire-0.3'
+# (the table KNEW it; the apt list never installed it — R48j-cross gave the
+# audio deps to dnf/zypper/xbps and missed apt/pacman/emerge; the self-heal
+# rescued the live run). Locks: the three lists carry the audio deps now,
+# the candidate generator + per-candidate verified installer exist, the
+# retry rescues unmapped modules instead of dead-ending, the provider hint,
+# and the step-2/4 EXPECTED-error note (the operator pasted the first
+# attempt's raw cmake error as a failure while the run healed to green).
+assert_contains_file "R130 apt build-dep list includes the PipeWire audio deps" 'libpipewire-0.3-dev libpulse-dev libsamplerate0-dev' "$VFIO_SCRIPT"
+assert_contains_file "R130 pacman build-dep list includes pipewire + libpulse" 'wayland-protocols pipewire libpulse ttf-dejavu' "$VFIO_SCRIPT"
+assert_contains_file "R130 emerge build-dep list includes pipewire + libpulse" 'media-libs/libsamplerate media-video/pipewire media-libs/libpulse' "$VFIO_SCRIPT"
+assert_contains_file "R130 candidate-name generator defined" '_lg_module_candidate_names() {' "$VFIO_SCRIPT"
+assert_contains_file "R130 per-candidate verified installer defined" '_lg_install_candidates_for_module() {' "$VFIO_SCRIPT"
+assert_contains_file "R130 retry rescues unmapped modules with candidates" 'No curated package mapping for' "$VFIO_SCRIPT"
+assert_contains_file "R130 retry names the provider-search hint on candidate failure" "dnf provides 'pkgconfig(<module>)'" "$VFIO_SCRIPT"
+assert_contains_file "R130 step 2/4 pre-warns that the first-attempt cmake error is expected" 'that is EXPECTED on the' "$VFIO_SCRIPT"
+
+# Functional: the candidate rescue for an UNKNOWN module. The stub PM
+# accepts ONLY 'libbrandnewmodule-dev'; the stub pkg-config sees the module
+# ONLY once that package "installed" it — the generator must offer the name
+# and the installer must verify before accepting. Second drive: a module no
+# candidate can provide must REFUSE (so the provider hint path is reachable).
+_r130c_rc=0
+(
+  _r130c_installed=""
+  note() { :; }
+  say() { :; }
+  pkg-config() { [[ "${2:-}" == "brandnewmodule" && -n "$_r130c_installed" ]]; }
+  _lg_install_pkgs() { local _p="$2"; if [[ "$_p" == "libbrandnewmodule-dev" ]]; then _r130c_installed="$_p"; return 0; fi; return 1; }
+  _r130c_cands="$(_lg_module_candidate_names apt-get brandnewmodule)"
+  # shellcheck disable=SC2086 # intentional word-split: the candidates are a space-joined list
+  if ! _lg_install_candidates_for_module apt-get brandnewmodule $_r130c_cands; then
+    exit 1
+  fi
+  [[ "$_r130c_installed" == "libbrandnewmodule-dev" ]] || exit 2
+  _r130c_installed=""
+  _r130c_cands="$(_lg_module_candidate_names apt-get unresolvablemodule)"
+  # shellcheck disable=SC2086 # intentional word-split: the candidates are a space-joined list
+  _lg_install_candidates_for_module apt-get unresolvablemodule $_r130c_cands && exit 3
+  exit 0
+) || _r130c_rc=$?
+case "$_r130c_rc" in
+  0) printf 'PASS: R130 unknown-module candidate rescue functional (resolve + refuse)\n' ;;
+  *) printf 'FAIL: R130 unknown-module candidate rescue functional rc=%d (1=not resolved, 2=wrong candidate accepted, 3=should have refused)\n' "$_r130c_rc" >&2
+     record_failure "R130 unknown-module candidate rescue functional (resolve + refuse)" ;;
+esac
+# Unit: the candidate generator follows the distro naming conventions (a
+# lib-prefixed, version-suffixed module derives the bare stem name).
+_r130c_gen="$(_lg_module_candidate_names dnf libpipewire-0.3 | tr '\n' ' ')"
+if grep -Fq ' pipewire-devel ' <<<" $_r130c_gen "; then
+  printf 'PASS: R130 candidate generator derives pipewire-devel from libpipewire-0.3 (dnf)\n'
+else
+  printf 'FAIL: R130 candidate generator did not derive pipewire-devel (got: %s)\n' "$_r130c_gen" >&2
+  record_failure "R130 candidate generator derives the dnf name from a lib-prefixed module"
+fi
+
+# ---- R130 part 3: the heal-chain robustness holes (run-2 forensics) ----
+# The live run-2: the heal FIRED but the operator still installed
+# libpipewire-0.3-dev by hand. Locks: the sudo-aware PM installer (the
+# R58/R59/R60/R61 ensure_* contract), the honest failed-install report (a
+# failed PM round never masquerades as "did not provide their .pc file"),
+# and the WRITABLE-LOG gate (a foreign-owned /tmp log made every tee fail
+# and the parser read the STALE previous attempt — sandbox-reproduced).
+assert_contains_file "R130 PM installer is sudo-aware" 'run $_sudo apt-get install -y "$@"' "$VFIO_SCRIPT"
+assert_contains_file "R130 PM installer gates sudo on non-root + sudo present" 'if [[ "${EUID:-$(id -u)}" -ne 0 ]] && have_cmd sudo; then' "$VFIO_SCRIPT"
+assert_contains_file "R130 failed PM round is reported as itself" 'the auto-install itself FAILED' "$VFIO_SCRIPT"
+assert_contains_file "R130 writable-log gate helper defined" '_ensure_lg_writable_build_log() {' "$VFIO_SCRIPT"
+assert_contains_file "R130 compile gates on the writable log before teeing" 'if ! _ensure_lg_writable_build_log; then' "$VFIO_SCRIPT"
+assert_contains_file "R130 writable-log fallback reassigns LG_BUILD_LOG" 'LG_BUILD_LOG="$_fb_log"' "$VFIO_SCRIPT"
+assert_contains_file "R130 writable-log probe uses the REAL open (the R87 discipline)" ': >>"$LG_BUILD_LOG"; } 2>/dev/null' "$VFIO_SCRIPT"
+
+# Functional: the writable-log fallback. A 0444 log (owner-locked against
+# even appends) must flip LG_BUILD_LOG to the per-uid fallback AND stay
+# usable; when NOTHING is writable the gate must refuse (an honest failure
+# beats a blind heal parsing a stale log).
+_r130d_rc=0
+(
+  note() { :; }
+  say() { :; }
+  _r130d_dir="$tmp_dir/r130d"; mkdir -p "$_r130d_dir"
+  printf 'stale-previous-attempt\n' >"$_r130d_dir/owner.log"
+  chmod 444 "$_r130d_dir/owner.log"
+  LG_BUILD_LOG="$_r130d_dir/owner.log"
+  _ensure_lg_writable_build_log || exit 1
+  [[ "$LG_BUILD_LOG" == "$_r130d_dir/owner.log.$(id -u)" ]] || exit 2
+  printf 'attempt-content\n' >"$LG_BUILD_LOG" || exit 3
+  LG_BUILD_LOG="/no/such/dir/lg/y.log"
+  _ensure_lg_writable_build_log && exit 4
+  exit 0
+) || _r130d_rc=$?
+case "$_r130d_rc" in
+  0) printf 'PASS: R130 writable-log fallback functional (per-uid fallback + refusal)\n' ;;
+  *) printf 'FAIL: R130 writable-log fallback functional rc=%d (1=gate refused the locked log, 2=LG_BUILD_LOG not reassigned, 3=fallback log not writable, 4=should have refused when nothing writable)\n' "$_r130d_rc" >&2
+     record_failure "R130 writable-log fallback functional (per-uid fallback + refusal)" ;;
+esac
 
 # ===================== R48m: Looking Glass desktop shortcut + localized desktop detection =====================
 # After a successful compile/install, the script now installs a .desktop

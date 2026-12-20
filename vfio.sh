@@ -1306,7 +1306,34 @@ SCRIPT_NAME="$(basename "$0")"
 # curated ∪ upstream, so a new upstream dependency lands the same day the
 # docs do. Knobs: VFIO_LG_DOCS_URL / VFIO_LG_WIKI_URL override the sources;
 # VFIO_LG_DOCS_FETCH=0 disables the online fetch entirely.
-SCRIPT_REVISION="R131"
+# R132 (the user question "when they change like B7 to B8 will the script handle
+# it?" + the accepted review points): (1) VERSION-ADAPTIVE DOCS SOURCE —
+# the R131 pin to the B7 docs URL would have kept serving the STABLE B7
+# dependency list after a B8 release while the compile still built master
+# (the exact drift the R130 machinery exists to absorb). New
+# _lg_discover_docs_url fetches the docs LANDING page and derives the
+# CURRENT version label from its <title> (verified live: "Looking Glass B7
+# documentation"; B8 404s today — the day it ships, the title flips to B8
+# and the script follows automatically, announcing the bump). Resolution
+# order: the explicit VFIO_LG_DOCS_URL override > the discovered CURRENT
+# docs URL > the pinned B7 fallback (LG keeps old version pages online —
+# verified: the B5.0.1 pages still exist) > the curated R130 lists. The
+# version-independent community wiki (R131) needs no discovery.
+# (2) SECURITY BOUNDARY (stated for a future reviewer): the scraped names
+# never reach a shell — they are word-split into ARRAY elements passed as
+# single argv tokens to the package manager, which resolves them ONLY
+# against the system's configured (signed/https) repositories. A hostile
+# or MITM'd page can therefore at worst make the PM install an EXISTING
+# repo package or fail the transaction — it cannot execute commands, add
+# repositories, or pull arbitrary code; curl -f fails on any HTTP error;
+# and every failure path falls back to the curated lists.
+# (3) CACHED-CLONE REUSE + REF PINNING: the old Step 1/4 did rm -rf + a
+# FULL clone (repo + submodules) every build; a cached clone now updates
+# via pull --ff-only (or fetch + checkout when VFIO_LG_CLIENT_REF pins a
+# stable tag, e.g. B7) + submodule update, falling back to a fresh clone
+# only when the update fails — rebuilds get minutes cheaper. Note the
+# docs' own rule: a pinned client needs the MATCHING Windows host app.
+SCRIPT_REVISION="R132"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -1597,6 +1624,12 @@ LG_CLIENT_DESKTOP="/usr/share/applications/looking-glass-client.desktop"
 # VFIO_LG_DOCS_FETCH=0 disables the online fetch entirely (curated only).
 LG_DOCS_BUILD_URL="https://looking-glass.io/docs/B7/_sources/build.rst.txt"
 LG_WIKI_OTHER_DISTROS_URL="https://looking-glass.io/wiki/Installation_on_other_distributions?action=raw"
+# R132: the docs LANDING page — its <title> carries the CURRENT version
+# label ("Looking Glass B7 documentation" today); _lg_discover_docs_url
+# reads it to follow B7 -> B8 -> ... automatically. No trailing _sources
+# path here — the discovered label is combined with LG_DOCS_BUILD_URL's
+# URL shape.
+LG_DOCS_ROOT_URL="https://looking-glass.io/docs/"
 # R69: built-in VM manager (--vm-tui / --vm-manager / main-menu option 12).
 # Formerly the standalone vm-tui.sh V1 — see the R69 revision note above for
 # the full rationale. Runtime knobs (env-overridable where noted):
@@ -23487,6 +23520,28 @@ _lg_parse_docs_deps() {
     | LC_ALL=C sort -u
 }
 
+# R132: auto-discover the CURRENT official docs version label from the docs
+# landing page's <title> (verified live: "Looking Glass B7 documentation";
+# the day B8 ships the title flips and this follows). Prints the CURRENT
+# build.rst.txt _sources URL, or EMPTY on any failure (no fetcher, offline,
+# title format changed) — the caller then uses the pinned B7 URL and the
+# curated lists. No recursion into the fetch-and-install helper.
+_lg_discover_docs_url() {
+  local -a _fetch=()
+  if have_cmd curl; then
+    _fetch=(curl -fsSL --max-time 20)
+  elif have_cmd wget; then
+    _fetch=(wget -qO- -T 20)
+  else
+    return 0
+  fi
+  local _html _ver
+  _html="$("${_fetch[@]}" "$LG_DOCS_ROOT_URL" 2>/dev/null)" || return 0
+  _ver="$(printf '%s' "$_html" | LC_ALL=C grep -oE 'Looking Glass [A-Za-z0-9._-]+ documentation' | head -n1 | LC_ALL=C sed -E 's/^Looking Glass ([A-Za-z0-9._-]+) documentation$/\1/' || true)"
+  [[ -n "$_ver" ]] || return 0
+  printf 'https://looking-glass.io/docs/%s/_sources/build.rst.txt\n' "$_ver"
+}
+
 # R131: FETCH the official Looking Glass build dependency list for $1 = pm
 # and install it (best-effort, ALWAYS returns 0 — the curated R130 lists run
 # in every branch too, so the net effect is curated ∪ upstream). Sources: the
@@ -23497,6 +23552,15 @@ _lg_parse_docs_deps() {
 # package so a single stale docs name is skipped instead of sinking the
 # batch. Drops the wrong audio stack's dev packages per the docs' own
 # PipeWire/PulseAudio warning (detected, not assumed).
+# R132: SECURITY BOUNDARY (stated for a future reviewer): the scraped names
+# never reach a shell — they are word-split into ARRAY elements passed as
+# single argv tokens to the package manager, which resolves them ONLY against
+# the system's configured (signed/https) repositories. A hostile or MITM'd
+# page can therefore at worst make the PM install an EXISTING repo package
+# or fail the transaction — it cannot execute commands, add repositories,
+# or pull arbitrary code. curl -f fails on any HTTP error, and every failure
+# path falls back to the curated lists. See the R132 header note for the
+# version-adaptive docs discovery that answers the B7->B8 question.
 _lg_fetch_install_docs_deps() {
   local _pm="${1:-}"
   [[ -n "$_pm" ]] || return 0
@@ -23518,9 +23582,26 @@ _lg_fetch_install_docs_deps() {
     return 0
   fi
   local -a _srcs=()
+  local _disc=""
   case "$_pm" in
     apt-get)
-      _srcs=("${VFIO_LG_DOCS_URL:-$LG_DOCS_BUILD_URL}" "${VFIO_LG_WIKI_URL:-$LG_WIKI_OTHER_DISTROS_URL}")
+      # R132: version-adaptive source resolution — an explicit
+      # VFIO_LG_DOCS_URL wins; otherwise DISCOVER the current docs version
+      # from the landing page title (follows B7->B8->... automatically),
+      # keep the pinned B7 page as the second source (LG leaves old version
+      # pages online), then the wiki. Dedup happens after parsing anyway.
+      if [[ -n "${VFIO_LG_DOCS_URL:-}" ]]; then
+        _srcs=("${VFIO_LG_DOCS_URL:-}" "${VFIO_LG_WIKI_URL:-$LG_WIKI_OTHER_DISTROS_URL}")
+      else
+        _disc="$(_lg_discover_docs_url)"
+        if [[ -n "$_disc" && "$_disc" != "$LG_DOCS_BUILD_URL" ]]; then
+          note "Docs version bump detected: the official docs now live at ${_disc} (the pinned default was $LG_DOCS_BUILD_URL) — using the CURRENT list."
+          _srcs=("$_disc" "$LG_DOCS_BUILD_URL")
+        else
+          _srcs=("$LG_DOCS_BUILD_URL")
+        fi
+        _srcs+=("${VFIO_LG_WIKI_URL:-$LG_WIKI_OTHER_DISTROS_URL}")
+      fi
       ;;
     *)
       _srcs=("${VFIO_LG_WIKI_URL:-$LG_WIKI_OTHER_DISTROS_URL}")
@@ -23653,13 +23734,48 @@ _lg_compile_from_source() {
     return 1
   fi
   : >"$LG_BUILD_LOG" 2>/dev/null || true
-  note "Step 1/4: Cloning Looking Glass source + submodules (git --progress)..."
-  rm -rf "$_src"
-  if ! git clone --progress --recurse-submodules https://github.com/gnif/LookingGlass.git "$_src" 2>&1 | tee -a "$LG_BUILD_LOG"; then
-    note "ERROR: failed to clone the Looking Glass repository."
-    _lg_dump_log_tail "$LG_BUILD_LOG"
+  # R132 (the accepted review points): (a) CACHED-CLONE REUSE — the old flow
+  # did rm -rf + a FULL clone (repo + submodules) on EVERY build; a cached
+  # clone now updates via pull --ff-only + submodule update, falling back to
+  # a fresh clone only when the update fails (diverged history, corrupt
+  # repo) — rebuilds get minutes cheaper. (b) REF PINNING — VFIO_LG_CLIENT_REF
+  # (default: master) pins the client to a stable tag (e.g. B7) for operators
+  # who prefer stable over bleeding-edge; per the docs' own rule, a pinned
+  # client needs the MATCHING host application inside Windows. The R130/R131
+  # drift machinery (curated ∪ upstream + self-heal) guards either choice.
+  local _ref="${VFIO_LG_CLIENT_REF:-master}"
+  local _clone_ok=0
+  if [[ -d "$_src/.git" ]]; then
+    if [[ "$_ref" == "master" ]]; then
+      note "Step 1/4: Reusing the cached clone at $_src (pull --ff-only + submodule update) — fresh clone only on failure..."
+      if git -C "$_src" pull --ff-only 2>&1 | tee -a "$LG_BUILD_LOG" \
+        && git -C "$_src" submodule update --init --recursive 2>&1 | tee -a "$LG_BUILD_LOG"; then
+        _clone_ok=1
+      fi
+    else
+      note "Step 1/4: Reusing the cached clone at $_src (fetch + checkout $_ref + submodule update)..."
+      if git -C "$_src" fetch origin --tags --progress 2>&1 | tee -a "$LG_BUILD_LOG" \
+        && git -C "$_src" checkout --force --quiet "$_ref" 2>&1 | tee -a "$LG_BUILD_LOG" \
+        && git -C "$_src" submodule update --init --recursive 2>&1 | tee -a "$LG_BUILD_LOG"; then
+        _clone_ok=1
+      fi
+    fi
+    if (( ! _clone_ok )); then
+      note "WARN: the cached clone could not be updated (diverged or corrupt) — falling back to a fresh clone."
+      rm -rf "$_src"
+    fi
+  fi
+  if (( ! _clone_ok )); then
+    note "Step 1/4: Cloning Looking Glass source + submodules (git --progress, ref=$_ref)..."
     rm -rf "$_src"
-    return 1
+    if git clone --progress --recurse-submodules --branch "$_ref" https://github.com/gnif/LookingGlass.git "$_src" 2>&1 | tee -a "$LG_BUILD_LOG"; then
+      _clone_ok=1
+    else
+      note "ERROR: failed to clone the Looking Glass repository (bad VFIO_LG_CLIENT_REF='$_ref'?)."
+      _lg_dump_log_tail "$LG_BUILD_LOG"
+      rm -rf "$_src"
+      return 1
+    fi
   fi
   rm -rf "$_build"; mkdir -p "$_build"
   local _gen="Unix Makefiles" _builder="make"

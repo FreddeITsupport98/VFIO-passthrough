@@ -731,7 +731,10 @@ assert_contains_file "R48j dnf fallback installs pipewire-devel" 'pipewire-devel
 assert_contains_file "R48j dnf fallback installs libdecor-devel" 'libdecor-devel' "$VFIO_SCRIPT"
 assert_contains_file "R48j apt fallback deps note mentions apt download progress" 'apt shows download progress' "$VFIO_SCRIPT"
 assert_contains_file "R48j LG_BUILD_LOG constant defined" 'LG_BUILD_LOG="/tmp/looking-glass-client-build.log"' "$VFIO_SCRIPT"
-assert_contains_file "R48j compile helper tees clone to terminal + log" 'git clone --progress --recurse-submodules https://github.com/gnif/LookingGlass.git "$_src" 2>&1 | tee -a "$LG_BUILD_LOG"' "$VFIO_SCRIPT"
+# R132 lockstep: the clone line gained the --branch pin (VFIO_LG_CLIENT_REF)
+# and a cached-clone reuse path — the tee-to-terminal+log contract (the R48j
+# intent) is unchanged.
+assert_contains_file "R48j/R132 clone tees to terminal + log (now with the ref pin)" 'git clone --progress --recurse-submodules --branch "$_ref" https://github.com/gnif/LookingGlass.git "$_src" 2>&1 | tee -a "$LG_BUILD_LOG"' "$VFIO_SCRIPT"
 _cmretry_fn="$(sed -n '/^_lg_cmake_with_retry()/,/^}/p' "$VFIO_SCRIPT")"
 assert_contains_text \
   "R48j/R48j-cross _lg_cmake_with_retry tees cmake to terminal + log" \
@@ -887,10 +890,10 @@ assert_contains_file "R48j-selfheal emerge branch sets _lg_pm=emerge" '_lg_pm="e
 # _lg_ensure_build_cmds auto-installs git + cmake via the detected $_lg_pm at
 # compile time (the R59/R60/R61 ensure_* pattern: no prompts, have_cmd
 # re-check as the success criterion, the exact manual command on failure).
-# R131 lockstep: the revision moved on to R131 — the CURRENT value is
+# R132 lockstep: the revision moved on to R132 — the CURRENT value is
 # hard-locked here (the newest round owns the hard lock; the older rounds'
 # locks above are value-agnostic so a future bump can never stale them).
-assert_contains_file "R131 revision bumped to R131" 'SCRIPT_REVISION="R131"' "$VFIO_SCRIPT"
+assert_contains_file "R132 revision bumped to R132" 'SCRIPT_REVISION="R132"' "$VFIO_SCRIPT"
 assert_contains_file "R130 _lg_ensure_build_cmds helper defined" '_lg_ensure_build_cmds() {' "$VFIO_SCRIPT"
 assert_contains_file "R130 compile calls the ensure helper before any hard abort" 'if ! _lg_ensure_build_cmds; then' "$VFIO_SCRIPT"
 assert_not_contains_file "R130 old bare git abort is gone" 'ERROR: git is not installed. Cannot clone the Looking Glass source.' "$VFIO_SCRIPT"
@@ -1161,6 +1164,72 @@ else
   printf 'FAIL: R131 drop pattern: unknown server must not drop anything\n' >&2
   record_failure "R131 drop pattern: unknown server keeps both audio stacks"
 fi
+
+# ===================== R132: version-adaptive docs source + cached clone + pin =====================
+# The user question: "when they change like B7 to B8 will the script handle
+# it?" — yes, now BY CONSTRUCTION: _lg_discover_docs_url reads the docs
+# landing page <title> (verified live: it carries the CURRENT version
+# label; B8 404s today but flips the title the day it ships) and the
+# fetch prefers the discovered URL over the pinned B7 constant. Plus the
+# accepted review points: the cached-clone reuse + VFIO_LG_CLIENT_REF pin,
+# and the security-boundary comment.
+assert_contains_file "R132 docs landing-page constant (version discovery source)" 'LG_DOCS_ROOT_URL="https://looking-glass.io/docs/"' "$VFIO_SCRIPT"
+assert_contains_file "R132 version-discovery helper defined" '_lg_discover_docs_url() {' "$VFIO_SCRIPT"
+assert_contains_file "R132 discovery note announces a version bump" 'Docs version bump detected' "$VFIO_SCRIPT"
+assert_contains_file "R132 layered docs source resolution (discovered > pinned)" '_srcs=("$_disc" "$LG_DOCS_BUILD_URL")' "$VFIO_SCRIPT"
+assert_contains_file "R132 client ref pin knob (default master)" 'VFIO_LG_CLIENT_REF:-master' "$VFIO_SCRIPT"
+assert_contains_file "R132 cached-clone reuse pulls instead of re-cloning" 'git -C "$_src" pull --ff-only' "$VFIO_SCRIPT"
+assert_contains_file "R132 cached-clone reuse updates submodules" 'git -C "$_src" submodule update --init --recursive' "$VFIO_SCRIPT"
+assert_contains_file "R132 pinned reuse fetches + checks out the ref" 'git -C "$_src" checkout --force --quiet "$_ref"' "$VFIO_SCRIPT"
+assert_contains_file "R132 fresh clone honors the ref pin" 'git clone --progress --recurse-submodules --branch "$_ref"' "$VFIO_SCRIPT"
+assert_contains_file "R132 cached-clone failure falls back to a fresh clone" 'the cached clone could not be updated' "$VFIO_SCRIPT"
+assert_contains_file "R132 security boundary comment present" 'SECURITY BOUNDARY' "$VFIO_SCRIPT"
+assert_contains_file "R132 security boundary: no shell, no arbitrary code" 'cannot execute commands, add repositories' "$VFIO_SCRIPT"
+
+# Functional: the version discovery against a stub curl serving a fake docs
+# landing page — the B8-title case proves the B7->B8 follow works BEFORE
+# upstream ships it; the B7 case pins the current behavior; the failing
+# fetch case proves the empty-output fallback to the pinned constant.
+_r132disc="$tmp_dir/r132disc"
+mkdir -p "$_r132disc"
+cat >"$_r132disc/curl" <<'R132C'
+#!/usr/bin/env bash
+# Serves a fake landing page for the docs root; R132_FAKE_VER=FAIL simulates
+# a dead fetch (curl -f behavior on HTTP errors) so the offline fallback
+# path is exercised deterministically.
+if [[ "${R132_FAKE_VER:-FAIL}" == "FAIL" ]]; then
+  exit 1
+fi
+for a in "$@"; do
+  case "$a" in
+    https://looking-glass.io/docs/)
+      printf '<title>Looking Glass %s documentation &mdash; Looking Glass %s documentation</title>\n' "$R132_FAKE_VER" "$R132_FAKE_VER"
+      exit 0
+      ;;
+  esac
+done
+exit 1
+R132C
+chmod +x "$_r132disc/curl"
+_r132disc_rc=0
+(
+  export R132_FAKE_VER=B8
+  export PATH="$_r132disc:$PATH"
+  _u="$(_lg_discover_docs_url)"
+  [[ "$_u" == 'https://looking-glass.io/docs/B8/_sources/build.rst.txt' ]] || exit 1
+  export R132_FAKE_VER=B7
+  _u="$(_lg_discover_docs_url)"
+  [[ "$_u" == 'https://looking-glass.io/docs/B7/_sources/build.rst.txt' ]] || exit 2
+  export R132_FAKE_VER=FAIL
+  _u="$(_lg_discover_docs_url)"
+  [[ -z "$_u" ]] || exit 3
+  exit 0
+) 2>/dev/null || _r132disc_rc=$?
+case "$_r132disc_rc" in
+  0) printf 'PASS: R132 docs-version discovery (B8 follow / B7 current / fetch-fail fallback)\n' ;;
+  *) printf 'FAIL: R132 docs-version discovery rc=%d (1=B8 case, 2=B7 case,3=fetch-fail case)\n' "$_r132disc_rc" >&2
+     record_failure "R132 docs-version discovery (B8 follow / B7 current / offline fallback)" ;;
+esac
 
 # ===================== R48m: Looking Glass desktop shortcut + localized desktop detection =====================
 # After a successful compile/install, the script now installs a .desktop

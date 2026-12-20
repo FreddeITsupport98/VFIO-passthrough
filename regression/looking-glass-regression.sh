@@ -890,10 +890,13 @@ assert_contains_file "R48j-selfheal emerge branch sets _lg_pm=emerge" '_lg_pm="e
 # _lg_ensure_build_cmds auto-installs git + cmake via the detected $_lg_pm at
 # compile time (the R59/R60/R61 ensure_* pattern: no prompts, have_cmd
 # re-check as the success criterion, the exact manual command on failure).
-# R132 lockstep: the revision moved on to R132 — the CURRENT value is
+# R133 lockstep: the revision moved on to R133 — the CURRENT value is
 # hard-locked here (the newest round owns the hard lock; the older rounds'
 # locks above are value-agnostic so a future bump can never stale them).
-assert_contains_file "R132 revision bumped to R132" 'SCRIPT_REVISION="R132"' "$VFIO_SCRIPT"
+# R133 also restored the header-comment lock (the top-of-file "Revision:"
+# line had drifted from the constant through R131/R132 — the R49 rule).
+assert_contains_file "R133 revision constant bumped to R133" 'SCRIPT_REVISION="R133"' "$VFIO_SCRIPT"
+assert_contains_file "R133 header revision line matches the constant" '# Revision: R133 — bumped on every change' "$VFIO_SCRIPT"
 assert_contains_file "R130 _lg_ensure_build_cmds helper defined" '_lg_ensure_build_cmds() {' "$VFIO_SCRIPT"
 assert_contains_file "R130 compile calls the ensure helper before any hard abort" 'if ! _lg_ensure_build_cmds; then' "$VFIO_SCRIPT"
 assert_not_contains_file "R130 old bare git abort is gone" 'ERROR: git is not installed. Cannot clone the Looking Glass source.' "$VFIO_SCRIPT"
@@ -1186,6 +1189,11 @@ assert_contains_file "R132 cached-clone failure falls back to a fresh clone" 'th
 assert_contains_file "R132 security boundary comment present" 'SECURITY BOUNDARY' "$VFIO_SCRIPT"
 assert_contains_file "R132 security boundary: no shell, no arbitrary code" 'cannot execute commands, add repositories' "$VFIO_SCRIPT"
 
+# ---- R133: the follow-up review nits (verified, then fixed) ----
+assert_contains_file "R133 discovery regex is stable-labels-only (RC/beta/alpha rejected)" 'Looking Glass B[0-9]+([.][0-9]+)* documentation' "$VFIO_SCRIPT"
+assert_contains_file "R133 pinned cached clone resets branch refs to the fetched tip" 'reset --hard --quiet "refs/remotes/origin/$_ref"' "$VFIO_SCRIPT"
+assert_contains_file "R133 pinned-reuse note says REF expects a tag" 'VFIO_LG_CLIENT_REF expects a TAG' "$VFIO_SCRIPT"
+
 # Functional: the version discovery against a stub curl serving a fake docs
 # landing page — the B8-title case proves the B7->B8 follow works BEFORE
 # upstream ships it; the B7 case pins the current behavior; the failing
@@ -1223,12 +1231,17 @@ _r132disc_rc=0
   export R132_FAKE_VER=FAIL
   _u="$(_lg_discover_docs_url)"
   [[ -z "$_u" ]] || exit 3
+  # R133: an RC-labelled title must NOT be followed (stable labels only) —
+  # discovery returns empty and the pinned constant carries the build.
+  export R132_FAKE_VER=B8-rc1
+  _u="$(_lg_discover_docs_url)"
+  [[ -z "$_u" ]] || exit 4
   exit 0
 ) 2>/dev/null || _r132disc_rc=$?
 case "$_r132disc_rc" in
-  0) printf 'PASS: R132 docs-version discovery (B8 follow / B7 current / fetch-fail fallback)\n' ;;
-  *) printf 'FAIL: R132 docs-version discovery rc=%d (1=B8 case, 2=B7 case,3=fetch-fail case)\n' "$_r132disc_rc" >&2
-     record_failure "R132 docs-version discovery (B8 follow / B7 current / offline fallback)" ;;
+  0) printf 'PASS: R132/R133 docs-version discovery (B8 follow / B7 current / fetch-fail / RC-rejected)\n' ;;
+  *) printf 'FAIL: R132/R133 docs-version discovery rc=%d (1=B8 case, 2=B7 case,3=fetch-fail case,4=RC-label leaked through)\n' "$_r132disc_rc" >&2
+     record_failure "R132/R133 docs-version discovery (B8 follow / B7 current / offline / RC-rejected)" ;;
 esac
 
 # ===================== R48m: Looking Glass desktop shortcut + localized desktop detection =====================

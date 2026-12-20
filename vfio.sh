@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R130 — bumped on every change; the full history is in changelog.md.
+# Revision: R133 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -1333,7 +1333,27 @@ SCRIPT_NAME="$(basename "$0")"
 # stable tag, e.g. B7) + submodule update, falling back to a fresh clone
 # only when the update fails — rebuilds get minutes cheaper. Note the
 # docs' own rule: a pinned client needs the MATCHING Windows host app.
-SCRIPT_REVISION="R132"
+# R133 (the follow-up review nits, each verified against the live code first):
+# (1) THE HEADER LIED — the top-of-file "Revision:" comment had been left
+# at R130 through the R131/R132 rounds (the R131 line-6 edit was rolled
+# back when that batch failed atomically, and R132 never touched it) while
+# SCRIPT_REVISION said R132; now both say R133 and the R49 rule (bump the
+# header comment AND the constant together) is restored.
+# (2) RC GUARD on the docs-version discovery — the old pattern
+# (Looking Glass [A-Za-z0-9._-]+ documentation) would happily follow
+# "B8-rc1"/beta/alpha labels during an upstream RC cycle and pull
+# release-candidate deps; the tightened pattern accepts only STABLE
+# labels (B7, B7.1, B5.0.1 — "B[0-9]+([.][0-9]+)*"), so an RC title
+# yields an empty discovery and the pinned B7 constant + wiki + curated
+# lists carry the build (low harm before, tighter now).
+# (3) BRANCH-STALENESS hardening for a pinned cached clone — a tag (the
+# expected VFIO_LG_CLIENT_REF use) is immutable so checkout --force is
+# exact; a BRANCH ref would sit on the stale local tip after fetch — now
+# such refs are reset --hard to refs/remotes/origin/<ref>, and the note
+# says REF expects a tag.
+# (4) NOTED, accepted as-is — discovery's bounded round-trips before an
+# offline build: VFIO_LG_DOCS_FETCH=0 already covers the offline case.
+SCRIPT_REVISION="R133"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -23524,8 +23544,11 @@ _lg_parse_docs_deps() {
 # landing page's <title> (verified live: "Looking Glass B7 documentation";
 # the day B8 ships the title flips and this follows). Prints the CURRENT
 # build.rst.txt _sources URL, or EMPTY on any failure (no fetcher, offline,
-# title format changed) — the caller then uses the pinned B7 URL and the
-# curated lists. No recursion into the fetch-and-install helper.
+# title format changed, or — R133 — the label is not a STABLE release
+# shape) — the caller then uses the pinned B7 URL and the curated lists.
+# R133: STABLE-ONLY GUARD — the pattern accepts B7 / B7.1 / B5.0.1 style
+# labels ONLY ("B[0-9]+([.][0-9]+)*"), rejecting RC/beta/alpha titles
+# ("B8-rc1") so an upstream transition can never pull candidate deps.
 _lg_discover_docs_url() {
   local -a _fetch=()
   if have_cmd curl; then
@@ -23537,7 +23560,7 @@ _lg_discover_docs_url() {
   fi
   local _html _ver
   _html="$("${_fetch[@]}" "$LG_DOCS_ROOT_URL" 2>/dev/null)" || return 0
-  _ver="$(printf '%s' "$_html" | LC_ALL=C grep -oE 'Looking Glass [A-Za-z0-9._-]+ documentation' | head -n1 | LC_ALL=C sed -E 's/^Looking Glass ([A-Za-z0-9._-]+) documentation$/\1/' || true)"
+  _ver="$(printf '%s' "$_html" | LC_ALL=C grep -oE 'Looking Glass B[0-9]+([.][0-9]+)* documentation' | head -n1 | LC_ALL=C sed -E 's/^Looking Glass (B[0-9]+([.][0-9]+)*) documentation$/\1/' || true)"
   [[ -n "$_ver" ]] || return 0
   printf 'https://looking-glass.io/docs/%s/_sources/build.rst.txt\n' "$_ver"
 }
@@ -23753,11 +23776,18 @@ _lg_compile_from_source() {
         _clone_ok=1
       fi
     else
-      note "Step 1/4: Reusing the cached clone at $_src (fetch + checkout $_ref + submodule update)..."
+      note "Step 1/4: Reusing the cached clone at $_src (fetch + checkout $_ref + submodule update; VFIO_LG_CLIENT_REF expects a TAG (e.g. B7) — branches are hardened below but may lag between fetches)..."
       if git -C "$_src" fetch origin --tags --progress 2>&1 | tee -a "$LG_BUILD_LOG" \
-        && git -C "$_src" checkout --force --quiet "$_ref" 2>&1 | tee -a "$LG_BUILD_LOG" \
-        && git -C "$_src" submodule update --init --recursive 2>&1 | tee -a "$LG_BUILD_LOG"; then
-        _clone_ok=1
+        && git -C "$_src" checkout --force --quiet "$_ref" 2>&1 | tee -a "$LG_BUILD_LOG"; then
+        # R133: a ref that resolves as a remote BRANCH is reset to the fetched
+        # tip (a plain checkout would leave the cached clone on the stale
+        # local ref); a TAG is immutable and skips this.
+        if git -C "$_src" rev-parse --verify --quiet "refs/remotes/origin/$_ref" >/dev/null 2>&1; then
+          git -C "$_src" reset --hard --quiet "refs/remotes/origin/$_ref" 2>&1 | tee -a "$LG_BUILD_LOG"
+        fi
+        if git -C "$_src" submodule update --init --recursive 2>&1 | tee -a "$LG_BUILD_LOG"; then
+          _clone_ok=1
+        fi
       fi
     fi
     if (( ! _clone_ok )); then

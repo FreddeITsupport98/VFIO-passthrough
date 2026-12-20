@@ -1281,7 +1281,32 @@ SCRIPT_NAME="$(basename "$0")"
 # previous sudo run made every tee fail and the parser read the STALE
 # previous-attempt log, going honestly blind ("no missing pkg-config module
 # identified") — sandbox-reproduced end-to-end before the fix.
-SCRIPT_REVISION="R130"
+# R131 (the user request: "make this vfio look into looking glass build
+# sources and fetch all packages to auto install universally" — scrape the
+# OFFICIAL upstream dependency list at run time instead of waiting for a
+# script update on every new Looking Glass release, with the accepted
+# caveats: keep the hardcoded curated lists as the fallback, and honor the
+# docs' own "do not blindly install both PipeWire and PulseAudio" warning):
+# the client install now FETCHES the upstream list — the official docs' raw
+# RST build page (pinned to B7, the docs site's current stable label — the
+# Debian apt block; the /docs/master/ path 404s) plus the community wiki's
+# raw wikitext (the page the official docs themselves point to for Fedora /
+# openSUSE / Arch / Void / Gentoo; both URLs + exact block formats verified
+# live 2026-12) — parses EVERY install command block for the detected PM
+# (multi-line backslash-continued AND single-line forms), drops the known
+# non-client junk the pages carry (nsis = the Windows installer builder;
+# dkms/kernel-devel/kernel-headers/linux-headers = the kernel-module
+# build; mingw-* = the msys2 host build; @sets), detects the ACTIVE sound
+# server (pactl's Server Name, pgrep fallback) and drops the OTHER audio
+# stack's dev packages per the official warning, then installs the list
+# WHOLE-BATCH-FIRST with a per-package retry when the batch fails (one
+# unresolvable name kills an entire apt/dnf/zypper transaction). Fail-soft
+# by design: any fetch/parse failure falls back to the curated R130
+# per-distro lists, which still run in every branch — the net effect is
+# curated ∪ upstream, so a new upstream dependency lands the same day the
+# docs do. Knobs: VFIO_LG_DOCS_URL / VFIO_LG_WIKI_URL override the sources;
+# VFIO_LG_DOCS_FETCH=0 disables the online fetch entirely.
+SCRIPT_REVISION="R131"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -1556,6 +1581,22 @@ LG_BUILD_LOG="/tmp/looking-glass-client-build.log"
 # instead of having to remember the binary path. Created after a successful
 # compile/install; removed by remove_looking_glass_client.
 LG_CLIENT_DESKTOP="/usr/share/applications/looking-glass-client.desktop"
+# R131: OFFICIAL Looking Glass build-dependency sources. The client install
+# fetches the CURRENT upstream dependency list at run time instead of waiting
+# for a script update on every new Looking Glass release (the R130 curated
+# lists + candidate rescue stay as the offline/parse-failure fallback):
+#   LG_DOCS_BUILD_URL         — the official docs' raw RST build page, pinned
+#                              to B7 (the docs site's current stable label;
+#                              carries the Debian apt install block).
+#   LG_WIKI_OTHER_DISTROS_URL — the community wiki's raw wikitext; the page
+#                              the official docs point to for every OTHER
+#                              distro (Fedora / openSUSE / Arch / Void /
+#                              Gentoo).
+# Both URLs + block formats verified live 2026-12 (the regression fixture
+# mirrors them). Env overrides: VFIO_LG_DOCS_URL / VFIO_LG_WIKI_URL;
+# VFIO_LG_DOCS_FETCH=0 disables the online fetch entirely (curated only).
+LG_DOCS_BUILD_URL="https://looking-glass.io/docs/B7/_sources/build.rst.txt"
+LG_WIKI_OTHER_DISTROS_URL="https://looking-glass.io/wiki/Installation_on_other_distributions?action=raw"
 # R69: built-in VM manager (--vm-tui / --vm-manager / main-menu option 12).
 # Formerly the standalone vm-tui.sh V1 — see the R69 revision note above for
 # the full rationale. Runtime knobs (env-overridable where noted):
@@ -23342,6 +23383,193 @@ _ensure_lg_writable_build_log() {
   return 1
 }
 
+# R131: detect the ACTIVE sound server — "pipewire" | "pulseaudio" |
+# "unknown". The official Looking Glass docs WARN: "Do not just blindly
+# install the list below, check if you are using PipeWire or PulseAudio and
+# adjust the list accordingly. Installing PipeWire libraries on a PulseAudio
+# system will result in a broken partial PipeWire install." — so the docs
+# fetch drops the WRONG audio stack's dev packages. pactl's "Server Name"
+# line is the canonical discriminator (a pipewire-pulse host reports
+# "PulseAudio (on PipeWire 1.x)"); pgrep is the fallback when pactl is
+# absent or no server answers (a headless build host reports unknown and both
+# stacks stay — the R130 self-heal backstops a wrong pick).
+_lg_active_audio_server() {
+  local _srv=""
+  if have_cmd pactl; then
+    _srv="$(LC_ALL=C timeout 10 pactl info 2>/dev/null | grep -m1 '^Server Name:' || true)"
+    case "$_srv" in
+      *PipeWire*) printf 'pipewire\n'; return 0 ;;
+      *ulse[Aa]udio*|*pulseaudio*) printf 'pulseaudio\n'; return 0 ;;
+    esac
+  fi
+  if have_cmd pgrep; then
+    if pgrep -x pipewire-pulse >/dev/null 2>&1 || pgrep -x pipewire >/dev/null 2>&1; then
+      printf 'pipewire\n'; return 0
+    fi
+    if pgrep -x pulseaudio >/dev/null 2>&1; then
+      printf 'pulseaudio\n'; return 0
+    fi
+  fi
+  printf 'unknown\n'
+}
+
+# R131: the ERE of the OTHER audio stack's dev packages to drop from the
+# upstream docs list for $1 = pm and $2 = detected sound server. Empty for
+# an unknown server (keep both stacks). Names verified against the official
+# docs (apt) + the community wiki (dnf/zypper/xbps/pacman/emerge) 2026-12.
+_lg_audio_drop_pattern() {
+  local _pm="$1" _srv="$2"
+  case "$_srv" in
+    pipewire)
+      case "$_pm" in
+        apt-get) printf '^(libpulse-dev)$' ;;
+        dnf) printf '^(pulseaudio-libs-devel)$' ;;
+        pacman) printf '^(libpulse)$' ;;
+        zypper|xbps-install) printf '^(libpulse-devel|pulseaudio-devel)$' ;;
+        emerge) printf '^(media-libs/libpulse)$' ;;
+        *) printf '' ;;
+      esac ;;
+    pulseaudio)
+      case "$_pm" in
+        apt-get) printf '^(libpipewire-0.3-dev)$' ;;
+        dnf|zypper|xbps-install) printf '^(pipewire-devel)$' ;;
+        pacman) printf '^(pipewire)$' ;;
+        emerge) printf '^(media-video/pipewire)$' ;;
+        *) printf '' ;;
+      esac ;;
+    *) printf '' ;;
+  esac
+}
+
+# R131: parse the Looking Glass install-dependency command blocks for $2 = pm
+# out of $1 = an already-fetched docs/wiki text file. Pure function (no
+# network) so the regression suite drives it against a local fixture. Prints
+# one package name per line, deduped, with the pages' known non-client junk
+# dropped: nsis (the Windows installer build), dkms/kernel-devel/kernel-
+# headers/linux-headers (the kernel-module build — the client build never
+# needs them), mingw-* (the msys2 host build), and @-prefixed set names
+# (Gentoo "emerge @setfile"). Handles BOTH block shapes verified live: the
+# docs' multi-line backslash-continued RST blocks and the wiki's single-line
+# "zypper in ..." blocks; collects EVERY matching block (the wiki splits the
+# optional/audio deps into separate per-feature blocks). Empty output = the
+# page format changed (the caller falls back to the curated lists).
+_lg_parse_docs_deps() {
+  local _file="$1" _pm="$2"
+  [[ -f "$_file" ]] || return 0
+  local _tok _tokre
+  case "$_pm" in
+    apt-get) _tok="apt-get install" ;;
+    dnf) _tok="dnf install" ;;
+    pacman) _tok="pacman -S" ;;
+    zypper) _tok="zypper " ;;
+    xbps-install) _tok="xbps-install" ;;
+    emerge) _tok="emerge " ;;
+    *) return 0 ;;
+  esac
+  _tokre="${_tok// /\\ }"
+  LC_ALL=C awk -v tok="$_tok" '
+    { line=$0; sub(/^[[:space:]]+/, "", line) }
+    !f && index(line, tok) == 1 {
+      f=1
+      print line
+      if (line !~ /\\[[:space:]]*$/) f=0
+      next
+    }
+    f {
+      print line
+      if (line !~ /\\[[:space:]]*$/) f=0
+    }
+  ' "$_file" 2>/dev/null \
+    | LC_ALL=C sed -E "s/^(sudo[[:space:]]+)?${_tokre}[[:space:]]*//" \
+    | LC_ALL=C sed -E 's/\\//g' \
+    | LC_ALL=C tr ' ' '\n' \
+    | LC_ALL=C sed -E '/^($|-|@|mingw)/d; /^(nsis|dkms|kernel-devel|kernel-headers|linux-headers)$/d' \
+    | LC_ALL=C sort -u
+}
+
+# R131: FETCH the official Looking Glass build dependency list for $1 = pm
+# and install it (best-effort, ALWAYS returns 0 — the curated R130 lists run
+# in every branch too, so the net effect is curated ∪ upstream). Sources: the
+# official docs RST (apt) + the community wiki (all PMs), 20s-bounded, curl
+# or wget, env-overridable, disable-able via VFIO_LG_DOCS_FETCH=0. Installs
+# the parsed list whole-batch-first; on a batch failure (ONE unresolvable
+# name fails the entire apt/dnf/zypper transaction) retries package-by-
+# package so a single stale docs name is skipped instead of sinking the
+# batch. Drops the wrong audio stack's dev packages per the docs' own
+# PipeWire/PulseAudio warning (detected, not assumed).
+_lg_fetch_install_docs_deps() {
+  local _pm="${1:-}"
+  [[ -n "$_pm" ]] || return 0
+  if [[ "${VFIO_LG_DOCS_FETCH:-1}" != "1" ]]; then
+    note "Online build-docs dependency fetch disabled (VFIO_LG_DOCS_FETCH=0) — the curated ${_pm} list applies."
+    return 0
+  fi
+  if (( DRY_RUN )); then
+    note "[DRY-RUN] would: fetch the official Looking Glass build dependency list (docs + wiki) and install it via $_pm."
+    return 0
+  fi
+  local -a _fetch=()
+  if have_cmd curl; then
+    _fetch=(curl -fsSL --max-time 20)
+  elif have_cmd wget; then
+    _fetch=(wget -qO- -T 20)
+  else
+    note "WARN: neither curl nor wget is available — cannot fetch the official docs dependency list; the curated ${_pm} list applies."
+    return 0
+  fi
+  local -a _srcs=()
+  case "$_pm" in
+    apt-get)
+      _srcs=("${VFIO_LG_DOCS_URL:-$LG_DOCS_BUILD_URL}" "${VFIO_LG_WIKI_URL:-$LG_WIKI_OTHER_DISTROS_URL}")
+      ;;
+    *)
+      _srcs=("${VFIO_LG_WIKI_URL:-$LG_WIKI_OTHER_DISTROS_URL}")
+      ;;
+  esac
+  note "Fetching the official Looking Glass build dependency list for ${_pm}..."
+  local _deps="" _src _tmp _new
+  for _src in "${_srcs[@]}"; do
+    _tmp="$(mktemp "${TMPDIR:-/tmp}/lgdocs.XXXXXX")" || continue
+    if "${_fetch[@]}" "$_src" >"$_tmp" 2>/dev/null; then
+      _new="$(_lg_parse_docs_deps "$_tmp" "$_pm")"
+      [[ -n "$_new" ]] && _deps="${_deps}${_deps:+$'\n'}$_new"
+    else
+      note "WARN: could not fetch $_src (offline / URL moved?) — the curated ${_pm} list still applies."
+    fi
+    rm -f "$_tmp"
+  done
+  _deps="$(printf '%s\n' "$_deps" | LC_ALL=C sed '/^$/d' | LC_ALL=C sort -u)"
+  if [[ -z "$_deps" ]]; then
+    note "WARN: no dependencies parsed from the official sources (format changed?) — the curated ${_pm} list still applies."
+    return 0
+  fi
+  local _srv _drop
+  _srv="$(_lg_active_audio_server)"
+  _drop="$(_lg_audio_drop_pattern "$_pm" "$_srv")"
+  if [[ -n "$_drop" ]]; then
+    _deps="$(printf '%s\n' "$_deps" | LC_ALL=C grep -vE "$_drop" || true)"
+    note "Sound server detected: $_srv — the docs list's other audio stack dev package(s) are skipped (per the official docs' warning)."
+  else
+    note "NOTE: could not detect the active sound server — installing BOTH the PipeWire and PulseAudio dev packages from the docs list; the R130 self-heal removes a wrong pick."
+  fi
+  local -a _arr=()
+  local _p
+  # shellcheck disable=SC2086 # intentional word-split: _deps is a newline/space-joined package list
+  for _p in $_deps; do _arr+=("$_p"); done
+  if (( ${#_arr[@]} == 0 )); then
+    note "WARN: the docs dependency list for $_pm parsed empty after filtering — the curated list still applies."
+    return 0
+  fi
+  note "Installing ${#_arr[@]} package(s) from the official Looking Glass sources: ${_arr[*]}"
+  if ! _lg_install_pkgs "$_pm" "${_arr[@]}"; then
+    note "WARN: the whole-batch install failed (one unresolvable name fails the entire ${_pm} transaction) — retrying one package at a time..."
+    for _p in "${_arr[@]}"; do
+      _lg_install_pkgs "$_pm" "$_p" || note "  skipped '$_p' (not installable on this system)"
+    done
+  fi
+  return 0
+}
+
 # R130: AUTO-INSTALL the Looking Glass source build's two COMMAND prerequisites
 # (git — the clone; cmake — the configure) when either is missing, instead of
 # the old hard abort. The live case: a fresh Debian/SparkyLinux host ran
@@ -23405,6 +23633,11 @@ _lg_compile_from_source() {
     note "[DRY-RUN] would: git clone --recurse-submodules gnif/LookingGlass + cmake + make + install to $LG_CLIENT_BIN"
     return 0
   fi
+  # R131: fetch + install the OFFICIAL upstream dependency list BEFORE the
+  # build — wired at the compile funnel so ALL six PM branches get it through
+  # one call site. Best-effort (always rc 0): any fetch/parse failure leaves
+  # the branch's curated R130 list (which still runs) carrying the build.
+  _lg_fetch_install_docs_deps "${_lg_pm:-}"
   # R130: git + cmake are AUTO-INSTALLED when missing (the up-front dep lists
   # install them together with everything else, but a partially-failed dep
   # install — or a list that simply omitted git, the live apt case — must not

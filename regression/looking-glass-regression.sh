@@ -887,7 +887,10 @@ assert_contains_file "R48j-selfheal emerge branch sets _lg_pm=emerge" '_lg_pm="e
 # _lg_ensure_build_cmds auto-installs git + cmake via the detected $_lg_pm at
 # compile time (the R59/R60/R61 ensure_* pattern: no prompts, have_cmd
 # re-check as the success criterion, the exact manual command on failure).
-assert_contains_file "R130 revision bumped to R130" 'SCRIPT_REVISION="R130"' "$VFIO_SCRIPT"
+# R131 lockstep: the revision moved on to R131 — the CURRENT value is
+# hard-locked here (the newest round owns the hard lock; the older rounds'
+# locks above are value-agnostic so a future bump can never stale them).
+assert_contains_file "R131 revision bumped to R131" 'SCRIPT_REVISION="R131"' "$VFIO_SCRIPT"
 assert_contains_file "R130 _lg_ensure_build_cmds helper defined" '_lg_ensure_build_cmds() {' "$VFIO_SCRIPT"
 assert_contains_file "R130 compile calls the ensure helper before any hard abort" 'if ! _lg_ensure_build_cmds; then' "$VFIO_SCRIPT"
 assert_not_contains_file "R130 old bare git abort is gone" 'ERROR: git is not installed. Cannot clone the Looking Glass source.' "$VFIO_SCRIPT"
@@ -1033,6 +1036,131 @@ case "$_r130d_rc" in
   *) printf 'FAIL: R130 writable-log fallback functional rc=%d (1=gate refused the locked log, 2=LG_BUILD_LOG not reassigned, 3=fallback log not writable, 4=should have refused when nothing writable)\n' "$_r130d_rc" >&2
      record_failure "R130 writable-log fallback functional (per-uid fallback + refusal)" ;;
 esac
+
+# ===================== R131: official upstream build-docs dependency fetch =====================
+# The user request: "make this vfio look into looking glass build sources
+# and fetch all packages to auto install universally" + the accepted
+# caveats (keep the curated fallback; honor the docs' PipeWire/PulseAudio
+# warning). Statics: the two source constants (URLs verified live), the four
+# helpers, the compile-funnel wiring, the disable knob, the batch-then-
+# per-package install fallback, the audio-stack filter note, and the junk
+# drop rules for the non-client blocks the pages carry.
+assert_contains_file "R131 docs source constant (B7 RST, pinned)" 'LG_DOCS_BUILD_URL="https://looking-glass.io/docs/B7/_sources/build.rst.txt"' "$VFIO_SCRIPT"
+assert_contains_file "R131 wiki source constant (other distros, raw wikitext)" 'LG_WIKI_OTHER_DISTROS_URL="https://looking-glass.io/wiki/Installation_on_other_distributions?action=raw"' "$VFIO_SCRIPT"
+assert_contains_file "R131 _lg_parse_docs_deps helper defined" '_lg_parse_docs_deps() {' "$VFIO_SCRIPT"
+assert_contains_file "R131 _lg_active_audio_server helper defined" '_lg_active_audio_server() {' "$VFIO_SCRIPT"
+assert_contains_file "R131 _lg_audio_drop_pattern helper defined" '_lg_audio_drop_pattern() {' "$VFIO_SCRIPT"
+assert_contains_file "R131 _lg_fetch_install_docs_deps helper defined" '_lg_fetch_install_docs_deps() {' "$VFIO_SCRIPT"
+assert_contains_file "R131 compile funnel calls the docs fetch" '_lg_fetch_install_docs_deps "${_lg_pm:-}"' "$VFIO_SCRIPT"
+assert_contains_file "R131 online fetch disable knob" 'VFIO_LG_DOCS_FETCH:-1' "$VFIO_SCRIPT"
+assert_contains_file "R131 curl fetch is time-bounded" 'curl -fsSL --max-time 20' "$VFIO_SCRIPT"
+assert_contains_file "R131 wget fallback fetch" 'wget -qO- -T 20' "$VFIO_SCRIPT"
+assert_contains_file "R131 batch failure falls back to per-package installs" 'retrying one package at a time' "$VFIO_SCRIPT"
+assert_contains_file "R131 wrong audio stack dropped per the official warning" 'other audio stack dev package(s) are skipped' "$VFIO_SCRIPT"
+assert_contains_file "R131 non-client junk dropped (nsis/kernel-module/mingw/sets)" '^(nsis|dkms|kernel-devel|kernel-headers|linux-headers)$' "$VFIO_SCRIPT"
+assert_contains_file "R131 unknown-server case keeps both audio stacks with a note" 'could not detect the active sound server' "$VFIO_SCRIPT"
+
+# Functional A: the parser against a LOCAL fixture that mirrors the EXACT
+# wire formats verified live (2026-12): the docs' multi-line backslash RST
+# blocks, the wiki's single-line "zypper in" block, the per-feature dnf
+# blocks (incl. the separate PipeWire-users / PulseAudio-users blocks), the
+# msys2 pacman mingw block, the nsis Windows-installer block, and Gentoo's
+# "emerge @setfile" line — all the traps a naive scraper falls into.
+_r131fx="$tmp_dir/r131-fixture.txt"
+cat >"$_r131fx" <<'R131EOF'
+Introduction prose that must not match.
+apt-get install binutils-dev cmake fonts-dejavu-core libfontconfig-dev \
+   gcc g++ pkg-config libegl-dev libgl-dev libgles-dev libspice-protocol-dev \
+   nettle-dev libx11-dev libpipewire-0.3-dev libpulse-dev libsamplerate0-dev
+apt-get install nsis
+dnf install cmake gcc gcc-c++ libglvnd-devel fontconfig-devel spice-protocol make nettle-devel \
+            pkgconf-pkg-config binutils-devel libXi-devel libXpresent-devel
+dnf install libdecor-devel
+dnf install pipewire-devel libsamplerate-devel
+dnf install pulseaudio-libs-devel libsamplerate-devel
+dnf install dkms kernel-devel kernel-headers
+zypper install binutils-devel make cmake fontconfig-devel libnettle-devel wayland-protocols-devel \
+               libconfig-devel nettle
+zypper in binutils-devel clang cmake pipewire-devel libpulse-devel fuse3-devel
+pacman -Syu cmake gcc libgl libegl fontconfig spice-protocol make nettle
+pacman -Syu git make mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake
+xbps-install -Syu cmake libglvnd-devel fontconfig-devel gmp-devel
+emerge sys-devel/binutils dev-util/cmake media-libs/fontconfig
+emerge @setfile
+git clone --recursive https://github.com/gnif/LookingGlass.git
+R131EOF
+_lg_docs_parse_ok() { # $1=pm, $2=must-contain list, $3=must-NOT-contain list, $4=name
+  local _pm="$1" _out _w _bad=0
+  _out="$(_lg_parse_docs_deps "$_r131fx" "$_pm")"
+  for _w in $2; do
+    if ! grep -Fxq "$_w" <<<"$_out"; then printf 'FAIL: %s — missing package %s (got: %s)\n' "$4" "$_w" "${_out//$'\n'/ }" >&2; record_failure "$4"; return 1; fi
+  done
+  for _w in $3; do
+    if grep -Fxq "$_w" <<<"$_out"; then printf 'FAIL: %s — junk package %s leaked through (got: %s)\n' "$4" "$_w" "${_out//$'\n'/ }" >&2; record_failure "$4"; return 1; fi
+  done
+  printf 'PASS: %s\n' "$4"
+}
+_lg_docs_parse_ok dnf "cmake gcc libglvnd-devel fontconfig-devel libdecor-devel pipewire-devel pulseaudio-libs-devel libsamplerate-devel" "dkms kernel-devel kernel-headers" "R131 parser: dnf blocks incl. both audio stacks, junk dropped"
+_lg_docs_parse_ok apt-get "binutils-dev cmake libpipewire-0.3-dev libpulse-dev libsamplerate0-dev fonts-dejavu-core" "nsis" "R131 parser: apt docs block, nsis dropped"
+_lg_docs_parse_ok pacman "cmake libgl libegl git make" "mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake" "R131 parser: pacman blocks, msys2 mingw dropped"
+_lg_docs_parse_ok zypper "pipewire-devel libpulse-devel fuse3-devel" "" "R131 parser: zypper install + single-line zypper in blocks"
+_lg_docs_parse_ok xbps-install "cmake libglvnd-devel fontconfig-devel" "" "R131 parser: xbps blocks"
+_lg_docs_parse_ok emerge "sys-devel/binutils dev-util/cmake media-libs/fontconfig" "@setfile" "R131 parser: emerge block, @set dropped"
+
+# Functional B: the sound-server detector against stub pactl/pgrep binaries
+# (no real audio dependency; the pgrep stub matters — this host RUNS real
+# pipewire, so the unknown case needs both stubs).
+_r131srv="$tmp_dir/r131srv"
+mkdir -p "$_r131srv"
+_r131_mk_pactl() { # $1 = the Server Name string, $2 = exit code
+  cat >"$_r131srv/pactl" <<R131P
+#!/usr/bin/env bash
+printf 'Server Name: $1\n'
+exit $2
+R131P
+  chmod +x "$_r131srv/pactl"
+}
+cat >"$_r131srv/pgrep" <<'R131PG'
+#!/usr/bin/env bash
+exit 1
+R131PG
+chmod +x "$_r131srv/pgrep"
+_r131srv_rc=0
+_r131_mk_pactl "PulseAudio (on PipeWire 1.6.1)" 0
+(
+  PATH="$_r131srv:$PATH" _srv="$(_lg_active_audio_server)"
+  [[ "$_srv" == pipewire ]] || exit 1
+  exit 0
+) 2>/dev/null || _r131srv_rc=$?
+_r131_mk_pactl "pulseaudio" 0
+(
+  PATH="$_r131srv:$PATH" _srv="$(_lg_active_audio_server)"
+  [[ "$_srv" == pulseaudio ]] || exit 2
+  exit 0
+) 2>/dev/null || _r131srv_rc=$(( _r131srv_rc + 2 ))
+_r131_mk_pactl "no-server" 1
+(
+  PATH="$_r131srv:$PATH" _srv="$(_lg_active_audio_server)"
+  [[ "$_srv" == unknown ]] || exit 4
+  exit 0
+) 2>/dev/null || _r131srv_rc=$(( _r131srv_rc + 4 ))
+case "$_r131srv_rc" in
+  0) printf 'PASS: R131 sound-server detector (pipewire / pulseaudio / unknown)\n' ;;
+  *) printf 'FAIL: R131 sound-server detector rc=%d (1=pipewire case, 2=pulse case, 4=unknown case)\n' "$_r131srv_rc" >&2
+     record_failure "R131 sound-server detector (pactl + pgrep stubs)" ;;
+esac
+
+# Functional C: the audio drop-pattern units (the docs' own warning — the
+# OTHER audio stack's dev packages are dropped, matched per-PM).
+assert_contains_text "R131 drop pattern: apt on PipeWire drops libpulse-dev" '^(libpulse-dev)$' "$(_lg_audio_drop_pattern apt-get pipewire)"
+assert_contains_text "R131 drop pattern: apt on Pulse drops libpipewire-0.3-dev" '^(libpipewire-0.3-dev)$' "$(_lg_audio_drop_pattern apt-get pulseaudio)"
+assert_contains_text "R131 drop pattern: dnf on Pulse drops pipewire-devel" '^(pipewire-devel)$' "$(_lg_audio_drop_pattern dnf pulseaudio)"
+if [[ -z "$(_lg_audio_drop_pattern apt-get unknown)" ]]; then
+  printf 'PASS: R131 drop pattern: unknown server keeps BOTH audio stacks (empty pattern)\n'
+else
+  printf 'FAIL: R131 drop pattern: unknown server must not drop anything\n' >&2
+  record_failure "R131 drop pattern: unknown server keeps both audio stacks"
+fi
 
 # ===================== R48m: Looking Glass desktop shortcut + localized desktop detection =====================
 # After a successful compile/install, the script now installs a .desktop

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R134 — bumped on every change; the full history is in changelog.md.
+# Revision: R135 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -1376,7 +1376,25 @@ SCRIPT_NAME="$(basename "$0")"
 # note with the manual command instead of dying. --uninstall-self removes the
 # marker but deliberately leaves the membership itself in place ('libvirt' is
 # a shared system group), reporting the exact gpasswd -d command instead.
-SCRIPT_REVISION="R134"
+# R135 (the accepted follow-up: "go with it — it should also stop the
+# watchdog when it is satisfied"): the deferred libvirt-group add now has a
+# DEDICATED SELF-TERMINATING WATCHER instead of relying on the next root
+# vfio run. When --install-self defers the add (group missing), it also
+# installs vfio-libvirt-group-wait.{service,timer} + a standalone
+# /usr/local/sbin/vfio-libvirt-group-wait.sh (oneshot, every 2 min, root):
+# the moment libvirt creates the group, the watcher adds the pending user,
+# sends the logout/reboot notification, and then STOPS AND REMOVES ITSELF
+# (timer + service + script — nothing keeps running once the job is done).
+# The same self-removal runs when ANY other path satisfies the add: a root
+# vfio run that completes it (maybe_complete_pending_libvirt_group) sweeps
+# the watcher units, and --uninstall-self removes them too. Deliberately a
+# SEPARATE unit from the R98 libvirt wedge auto-heal watchdog — that one
+# stays untouched (it protects the running system independent of this
+# one-shot job). New journal tag vfio-libvirt-group-wait added to
+# VFIO_JOURNAL_TAGS (the R84 rule). Also fixed here: the R134
+# already-a-member path cleared the pending marker even under --dry-run
+# (a dry run must never mutate); it now only reports.
+SCRIPT_REVISION="R135"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -1767,7 +1785,9 @@ LG_AUTOSTART_WATCHER="/usr/local/bin/vfio-lg-autostart"
 # component is added (grep "logger -t" to find them all; the generated
 # helper's failure-notify hints name the failure-relevant tags too — grep
 # "Check: journalctl").
-VFIO_JOURNAL_TAGS="vfio-dynamic vfio-live-attach vfio-reboot-flr vfio-park-keepalive"
+# R135: vfio-libvirt-group-wait = the deferred libvirt-group watcher
+# (self-terminating; see install_libvirt_group_wait).
+VFIO_JOURNAL_TAGS="vfio-dynamic vfio-live-attach vfio-reboot-flr vfio-park-keepalive vfio-libvirt-group-wait"
 # Per-user XDG autostart entry (same pattern as the tray's) — the actual path
 # is resolved per-desktop-user at install time (SUDO_USER).
 # Self-install: --install-self copies this script to /usr/local/bin/vfio (on
@@ -1788,6 +1808,14 @@ ZSH_COMPLETION_DIR="/usr/share/zsh/site-functions"
 # Deliberately OUTSIDE $VFIO_DYNAMIC_DIR: it is not VFIO config state and
 # must survive --reset's dynamic-dir sweep.
 LIBVIRT_GROUP_PENDING_FILE="/var/lib/vfio-libvirt-group.pending"
+# R135: the deferred-add watcher installed by --install-self when (and only
+# when) the libvirt group does not exist yet. A standalone oneshot script +
+# systemd service/timer pair that checks every 2 minutes, completes the
+# pending add the moment the group appears, then STOPS AND REMOVES ITSELF
+# (see install_libvirt_group_wait / _remove_libvirt_group_wait_units).
+LIBVIRT_GROUP_WAIT_SCRIPT="/usr/local/sbin/vfio-libvirt-group-wait.sh"
+LIBVIRT_GROUP_WAIT_UNIT="/etc/systemd/system/vfio-libvirt-group-wait.service"
+LIBVIRT_GROUP_WAIT_TIMER="/etc/systemd/system/vfio-libvirt-group-wait.timer"
 
 DEBUG=0
 DRY_RUN=0
@@ -3807,15 +3835,18 @@ Usage: $SCRIPT_NAME [--debug] [--dry-run] [--no-tui] [--vm-tui|--vm-manager [com
                   Also ensures your desktop user is in the 'libvirt' group (R134) so virsh /
                   vm-tui manage qemu:///system without a password prompt (libvirt's polkit
                   rule); when the group does not exist yet (libvirt not installed), a pending
-                  marker defers the add — any later root run completes it automatically once
-                  the group appears, with a "user added to libvirt group — log out or reboot"
-                  desktop notification.
+                  marker defers the add — a self-terminating background watcher (R135) then
+                  checks every 2 minutes, completes the add automatically once the group
+                  appears (with a "user added to libvirt group — log out or reboot" desktop
+                  notification), and stops + removes itself. Any root vfio run satisfies it
+                  the same way.
   --uninstall-self
                   Remove the self-installed /usr/local/bin/vfio + the 3 completion files
                   (our names only). Idempotent. Does NOT remove the VFIO config (use --reset for
                   that) or your repo copy. Requires root. Removes the pending libvirt-group
-                  marker (R134) if present; the group membership itself is left in place
-                  (shared system group — remove with 'sudo gpasswd -d <user> libvirt').
+                  marker + its self-terminating watcher (R134/R135) if present; the group
+                  membership itself is left in place (shared system group — remove with
+                  'sudo gpasswd -d <user> libvirt').
   --install-stealth-vm-tuning
                    Re-apply/refresh stealth/perf VM XML tuning on detected guest-GPU VMs without
                    re-running the full wizard. Requires an existing $CONF_FILE and libvirt.
@@ -35552,7 +35583,10 @@ ensure_libvirt_group_membership() {
       return 0
     fi
     if printf '%s\n' "$_user" >"$LIBVIRT_GROUP_PENDING_FILE" 2>/dev/null; then
-      note "Pending marker left: the next time vfio runs as root with the libvirt group present, '$_user' is added automatically (with a notification)."
+      note "Pending marker left: a self-terminating background watcher now checks every 2 minutes —"
+      note "the moment the libvirt group appears, '$_user' is added automatically (with a notification)"
+      note "and the watcher stops and removes itself."
+      install_libvirt_group_wait
     else
       note "WARN: could not write $LIBVIRT_GROUP_PENDING_FILE; the deferred libvirt group add will not fire. Add it manually later: sudo usermod -aG libvirt $_user"
     fi
@@ -35561,7 +35595,12 @@ ensure_libvirt_group_membership() {
 
   if id -nG "$_user" 2>/dev/null | grep -qw libvirt; then
     say "  ✔ '$_user' is already in the libvirt group (passwordless qemu:///system management via polkit)."
-    rm -f "$LIBVIRT_GROUP_PENDING_FILE" 2>/dev/null || true
+    # R135: a dry run must never mutate — only clear the marker (and stop
+    # the watcher, whose job is already done) in a real run.
+    if (( ! DRY_RUN )); then
+      rm -f "$LIBVIRT_GROUP_PENDING_FILE" 2>/dev/null || true
+      _remove_libvirt_group_wait_units
+    fi
     return 0
   fi
 
@@ -35575,6 +35614,8 @@ ensure_libvirt_group_membership() {
     say "    Log out or reboot for the new group membership to take effect."
     rm -f "$LIBVIRT_GROUP_PENDING_FILE" 2>/dev/null || true
     _vfio_libvirt_group_notify "$_user"
+    # R135: satisfied — stop+remove the self-terminating watcher.
+    _remove_libvirt_group_wait_units
   else
     note "WARN: usermod could not add '$_user' to the libvirt group; add it manually: sudo usermod -aG libvirt $_user"
   fi
@@ -35606,6 +35647,8 @@ maybe_complete_pending_libvirt_group() {
   if ! getent passwd "$_user" >/dev/null 2>&1; then
     note "Pending libvirt-group user '$_user' no longer exists; discarding the marker."
     rm -f "$LIBVIRT_GROUP_PENDING_FILE" 2>/dev/null || true
+    # R135: the pending add is concluded — stop+remove the watcher too.
+    _remove_libvirt_group_wait_units
     return 0
   fi
   if ! getent group libvirt >/dev/null 2>&1; then
@@ -35615,6 +35658,8 @@ maybe_complete_pending_libvirt_group() {
   if id -nG "$_user" 2>/dev/null | grep -qw libvirt; then
     note "The libvirt group is now available and '$_user' is already a member; clearing the pending marker."
     rm -f "$LIBVIRT_GROUP_PENDING_FILE" 2>/dev/null || true
+    # R135: satisfied — stop+remove the self-terminating watcher.
+    _remove_libvirt_group_wait_units
     return 0
   fi
 
@@ -35623,8 +35668,170 @@ maybe_complete_pending_libvirt_group() {
     say "libvirt group detected: added '$_user' to it (completing the deferred --install-self step)."
     say "Log out or reboot for the new group membership to take effect."
     _vfio_libvirt_group_notify "$_user"
+    # R135: the pending add is satisfied — stop+remove the self-terminating
+    # watcher too (no-op when it was never installed or already removed).
+    _remove_libvirt_group_wait_units
   else
     note "WARN: the pending libvirt-group usermod failed for '$_user'; the marker stays for the next run."
+  fi
+  return 0
+}
+
+# R135: best-effort stop + removal of the deferred libvirt-group watcher.
+# Called whenever the pending add is satisfied by a path OTHER than the
+# watcher itself (a root vfio run completing it in
+# maybe_complete_pending_libvirt_group / ensure_libvirt_group_membership, or
+# --uninstall-self): the watcher's whole job was to complete that add, so
+# once satisfied it must not keep running ("stop the watchdog when it is
+# satisfied"). Silent no-op when the watcher was never installed; never fatal.
+_remove_libvirt_group_wait_units() {
+  [[ -e "$LIBVIRT_GROUP_WAIT_TIMER" || -e "$LIBVIRT_GROUP_WAIT_UNIT" || -e "$LIBVIRT_GROUP_WAIT_SCRIPT" ]] || return 0
+  note "Stopping and removing the deferred libvirt-group watcher (its job is done)."
+  if have_cmd systemctl; then
+    run systemctl disable --now vfio-libvirt-group-wait.timer >/dev/null 2>&1 || true
+  fi
+  run rm -f "$LIBVIRT_GROUP_WAIT_TIMER" "$LIBVIRT_GROUP_WAIT_UNIT" "$LIBVIRT_GROUP_WAIT_SCRIPT"
+  if have_cmd systemctl; then
+    run systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+# R135: install the SELF-TERMINATING deferred-add watcher: a standalone
+# script + oneshot systemd service + 2-minute timer. Called by
+# ensure_libvirt_group_membership when the libvirt group does not exist yet,
+# so the pending add completes even if the user never runs vfio as root
+# again: the watcher adds the pending user the moment libvirt creates the
+# group, sends the logout/reboot desktop notification, and then STOPS AND
+# REMOVES ITSELF (timer + service + script) — nothing keeps running after
+# the job is done. Deliberately SEPARATE from the R98 libvirt wedge auto-
+# heal watchdog (that one stays installed: it protects the running system).
+# DRY_RUN-aware; a missing systemctl degrades to a note (the next root vfio
+# run then remains the completion path); never fatal.
+install_libvirt_group_wait() {
+  if (( DRY_RUN )); then
+    note "DRY-RUN: would install the deferred libvirt-group watcher ($LIBVIRT_GROUP_WAIT_SCRIPT + service + 2-minute timer)."
+    return 0
+  fi
+
+  write_file_atomic "$LIBVIRT_GROUP_WAIT_SCRIPT" 0755 "root:root" <<'WAITEOF'
+#!/usr/bin/env bash
+# vfio-libvirt-group-wait.sh — generated by vfio --install-self (R135).
+# SELF-TERMINATING watcher for the deferred libvirt-group add: waits for the
+# 'libvirt' group to appear (libvirt installed after the vfio self-install),
+# then adds the pending user recorded in the marker, notifies the desktop,
+# and REMOVES ITSELF (timer + service + script). Standalone by design — no
+# dependency on the vfio CLI. Runs as root from the systemd timer.
+set -euo pipefail
+export LC_ALL=C
+
+PENDING="/var/lib/vfio-libvirt-group.pending"
+SELF="/usr/local/sbin/vfio-libvirt-group-wait.sh"
+UNIT="/etc/systemd/system/vfio-libvirt-group-wait.service"
+TIMER="/etc/systemd/system/vfio-libvirt-group-wait.timer"
+
+wlog() { command -v logger >/dev/null 2>&1 && logger -t vfio-libvirt-group-wait -- "$*" 2>/dev/null || true; }
+
+self_remove() {
+  wlog "satisfied: stopping and removing the vfio-libvirt-group-wait watcher (timer + service + script)"
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl disable --now vfio-libvirt-group-wait.timer >/dev/null 2>&1 || true
+  fi
+  rm -f "$TIMER" "$UNIT" "$SELF" 2>/dev/null || true
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+}
+
+notify_added() {
+  # Best-effort desktop notification (the hook script's proven broadcast
+  # pattern): runuser + the user's session bus. Silent no-op headless.
+  local _u="$1" _rt _uid _sess
+  command -v notify-send >/dev/null 2>&1 || return 0
+  command -v runuser >/dev/null 2>&1 || return 0
+  for _rt in /run/user/*; do
+    [[ -d "$_rt" ]] || continue
+    _uid="$(basename "$_rt")"
+    [[ "$_uid" =~ ^[0-9]+$ ]] || continue
+    _sess="$(getent passwd "$_uid" 2>/dev/null | cut -d: -f1 || true)"
+    [[ -n "$_sess" ]] || continue
+    runuser -u "$_sess" -- env XDG_RUNTIME_DIR="$_rt" DBUS_SESSION_BUS_ADDRESS="unix:path=$_rt/bus" \
+      notify-send -u normal -t 10000 "VFIO: user added to libvirt group" \
+      "User '$_u' was added to the libvirt group — log out or reboot for it to take effect." \
+      >/dev/null 2>&1 || true
+  done
+  return 0
+}
+
+# No marker: the add was already satisfied elsewhere (a root vfio run beat
+# us to it) — nothing left to watch, remove ourselves.
+if [[ ! -f "$PENDING" ]]; then
+  self_remove
+  exit 0
+fi
+
+_user="$(head -n1 "$PENDING" 2>/dev/null | tr -d '[:space:]' || true)"
+if [[ -z "_user" ]]; then
+  rm -f "$PENDING" 2>/dev/null || true
+  self_remove
+  exit 0
+fi
+if ! getent passwd "$_user" >/dev/null 2>&1; then
+  wlog "pending user '$_user' no longer exists; discarding the marker and removing the watcher"
+  rm -f "$PENDING" 2>/dev/null || true
+  self_remove
+  exit 0
+fi
+
+# The libvirt group still does not exist: keep waiting (next timer tick).
+getent group libvirt >/dev/null 2>&1 || exit 0
+
+if id -nG "$_user" 2>/dev/null | grep -qw libvirt; then
+  wlog "libvirt group present and '$_user' is already a member; clearing the marker and removing the watcher"
+  rm -f "$PENDING" 2>/dev/null || true
+  self_remove
+  exit 0
+fi
+
+if usermod -aG libvirt "$_user"; then
+  rm -f "$PENDING" 2>/dev/null || true
+  wlog "libvirt group detected: added '$_user' to it (deferred vfio --install-self step complete); removing the watcher"
+  notify_added "$_user"
+  self_remove
+else
+  wlog "usermod failed for '$_user'; keeping the watcher armed for the next tick"
+fi
+exit 0
+WAITEOF
+
+  write_file_atomic "$LIBVIRT_GROUP_WAIT_UNIT" 0644 "root:root" <<'UNITEOF'
+[Unit]
+Description=VFIO deferred libvirt-group watcher (adds the pending user once the libvirt group exists, then removes itself)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vfio-libvirt-group-wait.sh
+UNITEOF
+
+  write_file_atomic "$LIBVIRT_GROUP_WAIT_TIMER" 0644 "root:root" <<'UNITEOF'
+[Unit]
+Description=Check every 2 minutes for the libvirt group (deferred vfio --install-self add)
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target
+UNITEOF
+
+  if have_cmd systemctl; then
+    run systemctl daemon-reload
+    run systemctl enable --now vfio-libvirt-group-wait.timer
+    say "  ✔ Deferred libvirt-group watcher installed: checks every 2 minutes and stops + removes itself once the add completes."
+  else
+    note "WARN: systemd (systemctl) not available — the deferred add falls back to completing on the next root vfio run."
   fi
   return 0
 }
@@ -35785,7 +35992,7 @@ uninstall_self() {
   note "  - the Looking Glass auto-start watcher + its autostart entries (R79)"
   note "  - the built-in VM manager's (vm-tui) runtime artifacts: $VM_TUI_LOG_FILE"
   note "    + the remembered VM state (last-vm + recent-vms; R69/R70)"
-  note "  - the pending libvirt-group marker (R134), if present"
+  note "  - the pending libvirt-group marker + its self-terminating watcher (R134/R135), if present"
   note "It does NOT remove the VFIO config (use --reset) or your repo copy."
   note "The libvirt auto-heal watchdog timer (R98) stays installed — it is standalone and protects the running system; --reset or --install-early-binding removes it."
 
@@ -35831,6 +36038,9 @@ uninstall_self() {
     run rm -f "$LIBVIRT_GROUP_PENDING_FILE"
     note "Removed the pending libvirt-group marker ($LIBVIRT_GROUP_PENDING_FILE)."
   fi
+  # R135: also stop+remove the deferred-add watcher (an --install-self
+  # artifact; the same best-effort sweep the satisfaction paths use).
+  _remove_libvirt_group_wait_units
   local _lg_u
   if _lg_u="$(_vfio_libvirt_group_user)" && id -nG "$_lg_u" 2>/dev/null | grep -qw libvirt; then
     note "'$_lg_u' is in the libvirt group (added by --install-self, R134) — left in place (shared system group)."

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # vfio-gpu-passthrough-setup.sh
 # Interactive multi-vendor (AMD/NVIDIA/Intel) GPU passthrough helper.
-# Revision: R133 — bumped on every change; the full history is in changelog.md.
+# Revision: R134 — bumped on every change; the full history is in changelog.md.
 #
 # Design goals (safety first):
 # - Bind ONLY the selected guest GPU (and selected associated PCI functions) to vfio-pci.
@@ -1353,7 +1353,30 @@ SCRIPT_NAME="$(basename "$0")"
 # says REF expects a tag.
 # (4) NOTED, accepted as-is — discovery's bounded round-trips before an
 # offline build: VFIO_LG_DOCS_FETCH=0 already covers the offline case.
-SCRIPT_REVISION="R133"
+# R134 (the user request: "--install-self should also add the user to the
+# libvirt group, and when the group is not available make sure the user is
+# added once it is detected as available, with a small notification"):
+# --install-self now ensures the DESKTOP user (SUDO_USER > the first live
+# /run/user/* session — the R71 resolution order, no display-env part) is a
+# member of the 'libvirt' group: libvirt's polkit rule returns YES for
+# org.libvirt.unix.manage only for group members, which is what lets virsh /
+# virt-manager / the built-in vm-tui manage qemu:///system with NO password
+# prompt — including from agent-less contexts (scripts, systemd units, SSH)
+# that otherwise spam the journal with "no polkit agent available" auth
+# failures. TWO-STEP for hosts without the group yet (libvirt not installed):
+# a pending marker (/var/lib/vfio-libvirt-group.pending, deliberately OUTSIDE
+# $VFIO_DYNAMIC_DIR so --reset's dynamic-dir sweep cannot discard it) records
+# the user, and a root-only hook in main() re-checks on EVERY root run — the
+# moment the group appears the add completes automatically and both the
+# install output AND a desktop notification ("user added to libvirt group —
+# log out or reboot", the generated hook script's proven runuser + session
+# bus broadcast pattern) tell the operator to log out (membership only takes
+# effect in new sessions). Idempotent (already-a-member is a plain ✔ line),
+# DRY_RUN-safe (notes only, zero mutations), a failed usermod degrades to a
+# note with the manual command instead of dying. --uninstall-self removes the
+# marker but deliberately leaves the membership itself in place ('libvirt' is
+# a shared system group), reporting the exact gpasswd -d command instead.
+SCRIPT_REVISION="R134"
 
 # R57: PATH hardening for non-root / minimal shells. On Debian-family systems
 # modprobe (and friends: runuser, modinfo, ...) live in /usr/sbin & /sbin,
@@ -1757,6 +1780,14 @@ SELF_INSTALL_BIN="/usr/local/bin/vfio"
 FISH_COMPLETION_DIR="/usr/share/fish/vendor_completions.d"
 BASH_COMPLETION_DIR="/usr/share/bash-completion/completions"
 ZSH_COMPLETION_DIR="/usr/share/zsh/site-functions"
+# R134: pending libvirt-group membership marker for --install-self. The
+# 'libvirt' group is created by the libvirt package; on hosts where libvirt
+# is not installed yet at self-install time, this marker records the desktop
+# user so a later root run completes the add the moment the group appears
+# (ensure_libvirt_group_membership / maybe_complete_pending_libvirt_group).
+# Deliberately OUTSIDE $VFIO_DYNAMIC_DIR: it is not VFIO config state and
+# must survive --reset's dynamic-dir sweep.
+LIBVIRT_GROUP_PENDING_FILE="/var/lib/vfio-libvirt-group.pending"
 
 DEBUG=0
 DRY_RUN=0
@@ -3773,10 +3804,18 @@ Usage: $SCRIPT_NAME [--debug] [--dry-run] [--no-tui] [--vm-tui|--vm-manager [com
                   with no 'source' step). Idempotent: re-run anytime to update the installed copy
                   + completions to the latest version. The repo copy is never touched. Requires
                   root. Separate from --reset (VFIO config) and --uninstall-self.
+                  Also ensures your desktop user is in the 'libvirt' group (R134) so virsh /
+                  vm-tui manage qemu:///system without a password prompt (libvirt's polkit
+                  rule); when the group does not exist yet (libvirt not installed), a pending
+                  marker defers the add — any later root run completes it automatically once
+                  the group appears, with a "user added to libvirt group — log out or reboot"
+                  desktop notification.
   --uninstall-self
                   Remove the self-installed /usr/local/bin/vfio + the 3 completion files
                   (our names only). Idempotent. Does NOT remove the VFIO config (use --reset for
-                  that) or your repo copy. Requires root.
+                  that) or your repo copy. Requires root. Removes the pending libvirt-group
+                  marker (R134) if present; the group membership itself is left in place
+                  (shared system group — remove with 'sudo gpasswd -d <user> libvirt').
   --install-stealth-vm-tuning
                    Re-apply/refresh stealth/perf VM XML tuning on detected guest-GPU VMs without
                    re-running the full wizard. Requires an existing $CONF_FILE and libvirt.
@@ -35442,6 +35481,154 @@ Reboot to make the VFIO binding take effect."
   fi
 }
 
+# R134: resolve the DESKTOP user a root-run should act on for the libvirt
+# group add — SUDO_USER (validated: not root, resolves to a passwd entry) >
+# the first live /run/user/* session's user. Empty (rc 1) when nothing
+# resolves; callers treat that as "skip with a note". Same resolution order
+# as _vmtui_lg_session (R71), without the display-env part.
+_vfio_libvirt_group_user() {
+  local _u="${SUDO_USER:-}" _rt _uid _cand
+  if [[ -n "$_u" && "$_u" != "root" ]] && getent passwd "$_u" >/dev/null 2>&1; then
+    printf '%s\n' "$_u"
+    return 0
+  fi
+  for _rt in /run/user/*; do
+    [[ -d "$_rt" ]] || continue
+    _uid="$(basename "$_rt")"
+    [[ "$_uid" =~ ^[0-9]+$ ]] || continue
+    _cand="$(getent passwd "$_uid" 2>/dev/null | cut -d: -f1 || true)"
+    if [[ -n "$_cand" && "$_cand" != "root" ]]; then
+      printf '%s\n' "$_cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# R134: the "user added to libvirt group — log out or reboot" desktop
+# notification. Best-effort broadcast to every live graphical session (the
+# generated hook script's proven runuser + session-bus pattern): silent
+# no-op without notify-send/runuser or on headless systems; never fatal.
+_vfio_libvirt_group_notify() {
+  local _added_user="$1" _rt _uid _sess
+  command -v notify-send >/dev/null 2>&1 || return 0
+  command -v runuser >/dev/null 2>&1 || return 0
+  for _rt in /run/user/*; do
+    [[ -d "$_rt" ]] || continue
+    _uid="$(basename "$_rt")"
+    [[ "$_uid" =~ ^[0-9]+$ ]] || continue
+    _sess="$(getent passwd "$_uid" 2>/dev/null | cut -d: -f1 || true)"
+    [[ -n "$_sess" ]] || continue
+    runuser -u "$_sess" -- env XDG_RUNTIME_DIR="$_rt" DBUS_SESSION_BUS_ADDRESS="unix:path=$_rt/bus" \
+      notify-send -u normal -t 10000 "VFIO: user added to libvirt group" \
+      "User '$_added_user' was added to the libvirt group — log out or reboot for it to take effect." \
+      >/dev/null 2>&1 || true
+  done
+  return 0
+}
+
+# R134: --install-self now also ensures the DESKTOP user is a member of the
+# 'libvirt' group. libvirt's polkit rule (50-libvirt.rules on Fedora/RHEL,
+# 60-libvirt.rules on Debian) returns YES for org.libvirt.unix.manage only
+# for group members — which is what lets virsh / virt-manager / this
+# script's own vm-tui manage qemu:///system with NO password prompt,
+# INCLUDING from contexts without a polkit agent (scripts, systemd units,
+# SSH), which otherwise spam the journal with "no polkit agent available"
+# auth failures. Two-step for hosts without the group yet (libvirt not
+# installed): leave a pending marker; every later root run completes the add
+# the moment the group appears (maybe_complete_pending_libvirt_group).
+# Idempotent; DRY_RUN-safe; a failed usermod degrades to a note, never dies.
+ensure_libvirt_group_membership() {
+  local _user
+  if ! _user="$(_vfio_libvirt_group_user)"; then
+    note "Could not resolve a desktop user for the libvirt group add (no SUDO_USER, no live graphical session); skipping."
+    return 0
+  fi
+
+  if ! getent group libvirt >/dev/null 2>&1; then
+    note "The 'libvirt' group does not exist yet (libvirt not installed?)."
+    if (( DRY_RUN )); then
+      note "DRY-RUN: would leave the pending marker $LIBVIRT_GROUP_PENDING_FILE so the next root run adds '$_user' once the group appears."
+      return 0
+    fi
+    if printf '%s\n' "$_user" >"$LIBVIRT_GROUP_PENDING_FILE" 2>/dev/null; then
+      note "Pending marker left: the next time vfio runs as root with the libvirt group present, '$_user' is added automatically (with a notification)."
+    else
+      note "WARN: could not write $LIBVIRT_GROUP_PENDING_FILE; the deferred libvirt group add will not fire. Add it manually later: sudo usermod -aG libvirt $_user"
+    fi
+    return 0
+  fi
+
+  if id -nG "$_user" 2>/dev/null | grep -qw libvirt; then
+    say "  ✔ '$_user' is already in the libvirt group (passwordless qemu:///system management via polkit)."
+    rm -f "$LIBVIRT_GROUP_PENDING_FILE" 2>/dev/null || true
+    return 0
+  fi
+
+  if (( DRY_RUN )); then
+    note "DRY-RUN: would add '$_user' to the libvirt group (usermod -aG libvirt $_user) + send the logout/reboot notification."
+    return 0
+  fi
+
+  if run usermod -aG libvirt "$_user"; then
+    say "  ✔ Added '$_user' to the libvirt group — passwordless qemu:///system management via polkit."
+    say "    Log out or reboot for the new group membership to take effect."
+    rm -f "$LIBVIRT_GROUP_PENDING_FILE" 2>/dev/null || true
+    _vfio_libvirt_group_notify "$_user"
+  else
+    note "WARN: usermod could not add '$_user' to the libvirt group; add it manually: sudo usermod -aG libvirt $_user"
+  fi
+  return 0
+}
+
+# R134: deferred libvirt-group completion — hooked into main() so EVERY root
+# run of vfio re-checks. Silent no-op unless the pending marker exists. When
+# the marker exists and the group is now present: complete the add
+# (idempotent when the user is already a member), clear the marker, and send
+# the logout/reboot desktop notification. When the group is still missing
+# the marker simply stays (the --install-self run already explained the
+# pending state). DRY_RUN reports without touching anything.
+maybe_complete_pending_libvirt_group() {
+  [[ -f "$LIBVIRT_GROUP_PENDING_FILE" ]] || return 0
+
+  local _user
+  _user="$(head -n1 "$LIBVIRT_GROUP_PENDING_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
+
+  if (( DRY_RUN )); then
+    note "DRY-RUN: a pending libvirt-group marker exists (user: '${_user:-<empty>}'); would complete the add when the libvirt group is available."
+    return 0
+  fi
+
+  if [[ -z "$_user" ]]; then
+    rm -f "$LIBVIRT_GROUP_PENDING_FILE" 2>/dev/null || true
+    return 0
+  fi
+  if ! getent passwd "$_user" >/dev/null 2>&1; then
+    note "Pending libvirt-group user '$_user' no longer exists; discarding the marker."
+    rm -f "$LIBVIRT_GROUP_PENDING_FILE" 2>/dev/null || true
+    return 0
+  fi
+  if ! getent group libvirt >/dev/null 2>&1; then
+    return 0  # group still not available: keep waiting silently
+  fi
+
+  if id -nG "$_user" 2>/dev/null | grep -qw libvirt; then
+    note "The libvirt group is now available and '$_user' is already a member; clearing the pending marker."
+    rm -f "$LIBVIRT_GROUP_PENDING_FILE" 2>/dev/null || true
+    return 0
+  fi
+
+  if run usermod -aG libvirt "$_user"; then
+    rm -f "$LIBVIRT_GROUP_PENDING_FILE" 2>/dev/null || true
+    say "libvirt group detected: added '$_user' to it (completing the deferred --install-self step)."
+    say "Log out or reboot for the new group membership to take effect."
+    _vfio_libvirt_group_notify "$_user"
+  else
+    note "WARN: the pending libvirt-group usermod failed for '$_user'; the marker stays for the next run."
+  fi
+  return 0
+}
+
 # Self-install: copy this script to /usr/local/bin/vfio (on PATH as the vfio command) and drop
 # the fish/bash/zsh completions into their vendor auto-load directories so they
 # load with no 'source' step. Idempotent: re-run to update the installed copy +
@@ -35554,6 +35741,12 @@ install_self() {
 
   SCRIPT_NAME="$_saved_script_name"
 
+  # R134: make sure the desktop user can manage qemu:///system without a
+  # password — libvirt group membership now, or deferred via the pending
+  # marker when the group does not exist yet (completed automatically by any
+  # later root run once libvirt is installed).
+  ensure_libvirt_group_membership
+
   say
   say "Done. Next steps:"
   say "  - vfio is now on PATH as $(basename "$SELF_INSTALL_BIN") (open a new shell or 'hash -r' / 'rehash')."
@@ -35592,6 +35785,7 @@ uninstall_self() {
   note "  - the Looking Glass auto-start watcher + its autostart entries (R79)"
   note "  - the built-in VM manager's (vm-tui) runtime artifacts: $VM_TUI_LOG_FILE"
   note "    + the remembered VM state (last-vm + recent-vms; R69/R70)"
+  note "  - the pending libvirt-group marker (R134), if present"
   note "It does NOT remove the VFIO config (use --reset) or your repo copy."
   note "The libvirt auto-heal watchdog timer (R98) stays installed — it is standalone and protects the running system; --reset or --install-early-binding removes it."
 
@@ -35627,6 +35821,20 @@ uninstall_self() {
     run rm -f "$VM_TUI_LOG_FILE" "$_vmtui_last" "$_vmtui_recent" 2>/dev/null || true
     run rmdir "$(_vmtui_config_dir)" 2>/dev/null || true
     note "Removed VM manager (vm-tui) runtime artifacts ($VM_TUI_LOG_FILE + remembered VM state)."
+  fi
+  # R134: sweep the pending libvirt-group marker — after uninstalling vfio
+  # nobody expects the deferred add to fire. The membership itself is
+  # deliberately NOT auto-removed: 'libvirt' is a shared system group (other
+  # libvirt tooling on the host may rely on it), so it is only REPORTED with
+  # the exact removal command.
+  if [[ -f "$LIBVIRT_GROUP_PENDING_FILE" ]]; then
+    run rm -f "$LIBVIRT_GROUP_PENDING_FILE"
+    note "Removed the pending libvirt-group marker ($LIBVIRT_GROUP_PENDING_FILE)."
+  fi
+  local _lg_u
+  if _lg_u="$(_vfio_libvirt_group_user)" && id -nG "$_lg_u" 2>/dev/null | grep -qw libvirt; then
+    note "'$_lg_u' is in the libvirt group (added by --install-self, R134) — left in place (shared system group)."
+    note "Remove it yourself if you want: sudo gpasswd -d $_lg_u libvirt"
   fi
   say
   note "If vfio was on PATH, run 'hash -r' (bash) / 'rehash' (zsh) so the shell forgets it."
@@ -38949,6 +39157,16 @@ main() {
   if [[ "$MODE" == "print-zsh-completion" ]]; then
     print_zsh_completion
     exit 0
+  fi
+
+  # R134: deferred libvirt-group completion — silently no-op on every run
+  # without a pending marker (see maybe_complete_pending_libvirt_group).
+  # Root-only (a non-root run re-execs under sudo below and lands here as
+  # root on its second pass); --uninstall-self is excluded because
+  # uninstall_self clears the marker itself; --help and the completion
+  # printers have already exited above.
+  if [[ "${EUID:-$(id -u)}" -eq 0 && "${MODE:-}" != "uninstall-self" ]]; then
+    maybe_complete_pending_libvirt_group
   fi
 
   # Core tools used across modes
